@@ -9,6 +9,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -1547,9 +1549,324 @@ async function main(): Promise<void> {
     }
   }
 
+  // ---- 13. LLM agent exposes MCP tools and edits the page live mid-loop ----
+  const agentPort = PORT + 2;
+  const AGENT_API = `http://127.0.0.1:${agentPort}`;
+  const agentDb = `/tmp/opencode/a2ui-e2e-agent-${process.pid}.db`;
+  for (const suffix of ['', '-wal', '-shm']) rmSync(agentDb + suffix, { force: true });
+
+  const agentRequests: Array<{ headers: Record<string, any>; payload: any }> = [];
+  let releaseFinalReply!: () => void;
+  const finalReplyGate = new Promise<void>((resolveGate) => {
+    releaseFinalReply = resolveGate;
+  });
+  let secondRequestArrived = false;
+  let midLoopSnapshot: any = null;
+  const mockLlm = createHttpServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    agentRequests.push({ headers: req.headers, payload });
+    res.setHeader('Content-Type', 'application/json');
+    if (agentRequests.length === 1) {
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-mock-1',
+          object: 'chat.completion',
+          choices: [
+            {
+              index: 0,
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call_edit_ok',
+                    type: 'function',
+                    function: {
+                      name: 'edit_text',
+                      arguments: JSON.stringify({ nodeId: 'hero_title', text: 'LLM 通过 MCP 实时生成' }),
+                    },
+                  },
+                  {
+                    id: 'call_edit_bad',
+                    type: 'function',
+                    function: {
+                      name: 'edit_text',
+                      arguments: JSON.stringify({ nodeId: 'cta_missing_node', text: '不存在' }),
+                    },
+                  },
+                  {
+                    id: 'call_theme_ok',
+                    type: 'function',
+                    function: {
+                      name: 'set_ui_state',
+                      arguments: JSON.stringify({ path: '/ui/accent', value: 'emerald' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    secondRequestArrived = true;
+    // Pause the final LLM reply so the test can verify the page already
+    // changed via SSE while the agent loop is still awaiting the model.
+    midLoopSnapshot = await (await realFetch(`${AGENT_API}/api/pages/todos`)).json();
+    await finalReplyGate;
+    res.end(
+      JSON.stringify({
+        id: 'chatcmpl-mock-2',
+        object: 'chat.completion',
+        choices: [
+          {
+            index: 0,
+            finish_reason: 'stop',
+            message: { role: 'assistant', content: '已完成页面与主题更新。' },
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((resolveListen) => mockLlm.listen(0, '127.0.0.1', resolveListen));
+  const mockLlmPort = (mockLlm.address() as AddressInfo).port;
+
+  const agentServer: ChildProcess = spawn(tsxBin, ['server/index.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(agentPort),
+      A2UI_DB_PATH: agentDb,
+      A2UI_LLM_API_KEY: 'test-key',
+      OPENAI_API_KEY: '',
+      A2UI_LLM_BASE_URL: `http://127.0.0.1:${mockLlmPort}/v1`,
+      A2UI_LLM_MODEL: 'mock-mcp-agent',
+      A2UI_LLM_TIMEOUT_MS: '5000',
+      PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`,
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let agentStderr = '';
+  agentServer.stderr?.on('data', (chunk) => {
+    agentStderr += String(chunk);
+  });
+  const sseAbort = new AbortController();
+  try {
+    let agentUp = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        if ((await realFetch(`${AGENT_API}/api/health`)).ok) {
+          agentUp = true;
+          break;
+        }
+      } catch {
+        /* not up yet */
+      }
+      await sleep(100);
+    }
+    assert.ok(agentUp, `LLM agent server did not start: ${agentStderr}`);
+
+    const agentCatalog = (await (
+      await realFetch(`${AGENT_API}/api/mcp?surface=todo_list`)
+    ).json()) as any;
+    assert.equal(agentCatalog.planner.mode, 'llm');
+    assert.equal(agentCatalog.planner.configured, true);
+    assert.equal(agentCatalog.planner.model, 'mock-mcp-agent');
+    const mcpToolNames = agentCatalog.tools.map((tool: any) => tool.name);
+
+    // Subscribe to SSE before sending the chat message.
+    const sseEvents: any[] = [];
+    const sseRes = await realFetch(`${AGENT_API}/api/stream?surface=todo_list&since=0`, {
+      headers: { Accept: 'text/event-stream' },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body!.getReader();
+    const sseDecoder = new TextDecoder();
+    const pumpSse = (async () => {
+      let buffer = '';
+      let dataLines: string[] = [];
+      try {
+        for (;;) {
+          const { done, value } = await sseReader.read();
+          if (done) break;
+          buffer += sseDecoder.decode(value, { stream: true });
+          let newline = buffer.indexOf('\n');
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline).replace(/\r$/, '');
+            buffer = buffer.slice(newline + 1);
+            if (line === '') {
+              if (dataLines.length > 0) sseEvents.push(JSON.parse(dataLines.join('\n')));
+              dataLines = [];
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+            newline = buffer.indexOf('\n');
+          }
+        }
+      } catch {
+        /* aborted at cleanup */
+      }
+    })();
+
+    let agentChatSettled = false;
+    const agentChatPromise = realFetch(`${AGENT_API}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        surfaceId: 'todo_list',
+        message: '把主标题改成「LLM 通过 MCP 实时生成」并换成 emerald 主题',
+      }),
+    }).then(async (res) => ({ res, body: (await res.json()) as any }));
+    const settledChat = agentChatPromise.finally(() => {
+      agentChatSettled = true;
+    });
+
+    // The first two MCP tool calls broadcast SSE before the LLM returns.
+    await waitFor('two live MCP tool SSE envelopes', () => sseEvents.length >= 2, 5000);
+    assert.equal(agentChatSettled, false, 'page updates over SSE before the LLM final reply');
+    await waitFor(
+      'LLM second round awaited after tool results',
+      () => secondRequestArrived && midLoopSnapshot !== null,
+      5000,
+    );
+    assert.equal(
+      midLoopSnapshot.components.find((component: any) => component.id === 'hero_title').text,
+      'LLM 通过 MCP 实时生成',
+      'SQLite already updated while the LLM loop is still running',
+    );
+    assert.equal(midLoopSnapshot.data.ui.accent, 'emerald');
+    assert.equal(midLoopSnapshot.revision, 2);
+    assert.equal(midLoopSnapshot.seq, 2);
+    assert.equal(sseEvents[0].seq, 1);
+    assert.equal(sseEvents[0].revision, 1);
+    assert.equal(sseEvents[0].causedBy, 'chat');
+    assert.equal(sseEvents[0].messages[0].version, '1.0');
+    assert.equal(sseEvents[0].messages[0].updateComponents.surfaceId, 'todo_list');
+    assert.equal(
+      sseEvents[0].messages[0].updateComponents.components.find(
+        (node: any) => node.id === 'hero_title',
+      ).text,
+      'LLM 通过 MCP 实时生成',
+    );
+    assert.equal(sseEvents[1].seq, 2);
+    assert.equal(sseEvents[1].revision, 2);
+    assert.equal(sseEvents[1].messages[0].updateDataModel.path, '/ui/accent');
+    assert.equal(sseEvents[1].messages[0].updateDataModel.value, 'emerald');
+
+    releaseFinalReply();
+    const { res: agentChatRes, body: agentChat } = await settledChat;
+    assert.equal(agentChatRes.status, 200);
+    assert.equal(agentChat.ok, true);
+    assert.equal(agentChat.planner.mode, 'llm');
+    assert.equal(agentChat.planner.configured, true);
+    assert.equal(agentChat.planner.model, 'mock-mcp-agent');
+    assert.equal(agentChat.fallbackReason, undefined);
+    assert.equal(agentChat.assistantMessage.content, '已完成页面与主题更新。');
+    assert.equal(agentChat.changed, true);
+    assert.equal(agentChat.revision, 2);
+    assert.equal(agentChat.seq, 2);
+    assert.deepEqual(
+      agentChat.toolCalls.map((call: any) => [call.name, call.ok]),
+      [
+        ['edit_text', true],
+        ['edit_text', false],
+        ['set_ui_state', true],
+      ],
+    );
+    assert.match(agentChat.toolCalls[1].error, /cta_missing_node/);
+    assert.deepEqual(
+      agentChat.applied.map((item: any) => item.type),
+      ['edit_text', 'set_ui_state'],
+    );
+    assert.equal(agentChat.errors.length, 1);
+    assert.match(agentChat.errors[0], /未找到组件节点「cta_missing_node」/);
+    assert.equal(agentChat.assistantMessage.meta.planner.mode, 'llm');
+    assert.equal(agentChat.assistantMessage.meta.toolCalls.length, 3);
+    assert.equal(agentChat.assistantMessage.meta.applied.length, 2);
+    assert.equal(agentChat.assistantMessage.meta.errors.length, 1);
+    assert.equal(agentChat.assistantMessage.meta.revision, 2);
+    assert.equal(agentChat.assistantMessage.meta.seq, 2);
+
+    // The first LLM request carried the MCP tools/list schemas as function tools.
+    assert.equal(agentRequests.length, 2);
+    assert.equal(agentRequests[0].headers.authorization, 'Bearer test-key');
+    assert.equal(agentRequests[0].payload.model, 'mock-mcp-agent');
+    assert.equal(agentRequests[0].payload.tool_choice, 'auto');
+    assert.deepEqual(
+      agentRequests[0].payload.tools.map((tool: any) => tool.function.name),
+      mcpToolNames,
+    );
+    for (const tool of agentRequests[0].payload.tools) {
+      assert.equal(tool.type, 'function');
+      assert.equal(tool.function.parameters.type, 'object');
+      assert.equal(tool.function.parameters.additionalProperties, false);
+    }
+    const systemPrompt = agentRequests[0].payload.messages[0];
+    assert.equal(systemPrompt.role, 'system');
+    assert.match(systemPrompt.content, /页面编辑代理/);
+    assert.match(systemPrompt.content, /MCP 工具/);
+    assert.match(systemPrompt.content, /hero_title/);
+    assert.equal(
+      agentRequests[0].payload.messages.at(-1).content,
+      '把主标题改成「LLM 通过 MCP 实时生成」并换成 emerald 主题',
+    );
+
+    // The second LLM round received each MCP tools/call result.
+    const secondMessages = agentRequests[1].payload.messages;
+    const assistantToolMessage = secondMessages.find(
+      (item: any) => item.role === 'assistant' && Array.isArray(item.tool_calls),
+    );
+    assert.equal(assistantToolMessage.tool_calls.length, 3);
+    const toolMessages = secondMessages.filter((item: any) => item.role === 'tool');
+    assert.equal(toolMessages.length, 3);
+    assert.deepEqual(
+      toolMessages.map((item: any) => item.tool_call_id),
+      ['call_edit_ok', 'call_edit_bad', 'call_theme_ok'],
+    );
+    assert.match(toolMessages[0].content, /"changed":true/);
+    assert.match(toolMessages[0].content, /hero_title/);
+    assert.match(toolMessages[1].content, /cta_missing_node/);
+    assert.match(toolMessages[2].content, /emerald/);
+
+    // Persisted history keeps planner + MCP tool call metadata.
+    const agentHistory = (await (
+      await realFetch(`${AGENT_API}/api/chat?surface=todo_list`)
+    ).json()) as any;
+    assert.equal(agentHistory.messages.length, 2);
+    assert.equal(agentHistory.messages[1].meta.planner.mode, 'llm');
+    assert.equal(agentHistory.messages[1].meta.toolCalls.length, 3);
+    assert.equal(agentHistory.messages[1].meta.errors.length, 1);
+
+    sseAbort.abort();
+    await pumpSse;
+  } finally {
+    releaseFinalReply?.();
+    sseAbort.abort();
+    agentServer.kill('SIGTERM');
+    await new Promise<void>((resolveClose) => mockLlm.close(() => resolveClose()));
+    await sleep(150);
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        rmSync(agentDb + suffix, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   assert.deepEqual(consoleErrors, [], `unexpected console errors:\n${consoleErrors.join('\n')}`);
   console.log(
-    '\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger, showcase sections/tabs/charts/controls, chat LLM/local edits (text/theme/sections/todos/reset), persisted history, MCP catalog JSON-RPC + panel, LLM fallback',
+    '\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger, showcase sections/tabs/charts/controls, chat LLM/local edits (text/theme/sections/todos/reset), persisted history, MCP catalog JSON-RPC + panel, LLM agent MCP tool-calling live SSE, LLM fallback',
   );
 }
 

@@ -1,20 +1,39 @@
 /**
- * Chat orchestration: persist messages, build surface context, ask the LLM
- * (falling back to the local planner), apply operations transactionally and
+ * Chat orchestration: persist messages, build surface context, let the LLM
+ * agent call MCP tools (or fall back to the deterministic local planner) and
  * return the canonical assistant message.
+ *
+ * In LLM mode every MCP `tools/call` applies its operation immediately to
+ * SQLite and broadcasts SSE, so the page rerenders while the agent is still
+ * running. If the first LLM request fails, operations are planned locally and
+ * applied in one batch; any partial agent work is reported as interrupted.
  */
 import type {
+  AppliedOperation,
   ApiErrorBody,
   ChatHistoryResponse,
+  ChatOperation,
   ChatProviderInfo,
   ChatSendResponse,
+  ChatToolCallRecord,
 } from '../../shared/chat';
 import type { SurfaceHub } from '../runtime/hub';
 import { buildMcpCatalog } from '../mcp/registry';
 import { getPlannerInfo } from './llm';
-import { planLocalEdit, planWithLlm, type PlannedEdit } from './planner';
+import { planLocalEdit, runLlmAgent } from './planner';
 
 const MAX_MESSAGE_LENGTH = 4000;
+
+interface EditOutcome {
+  reply: string;
+  operations: ChatOperation[];
+  applied: AppliedOperation[];
+  errors: string[];
+  revision: number;
+  seq: number;
+  changed: boolean;
+  toolCalls?: ChatToolCallRecord[];
+}
 
 export class ChatService {
   constructor(private readonly hub: SurfaceHub) {}
@@ -33,6 +52,33 @@ export class ChatService {
     if (!this.hub.getSurfaceContext(surfaceId)) return false;
     this.hub.clearChatMessages(surfaceId);
     return true;
+  }
+
+  private applyLocalPlan(
+    surfaceId: string,
+    message: string,
+    catalog: ReturnType<typeof buildMcpCatalog>,
+  ): EditOutcome {
+    const plan = planLocalEdit(message, catalog!);
+    const apply = this.hub.applyChatOperations(surfaceId, plan.operations, 'chat');
+    const errors = [...(plan.validationErrors ?? []), ...apply.errors];
+    let reply = plan.reply;
+    if (errors.length > 0) {
+      if (apply.applied.length > 0) {
+        reply = `${reply}\n\n部分操作未执行：${errors.join('；')}`;
+      } else if (plan.operations.length > 0) {
+        reply = `${reply}\n\n未执行：${errors.join('；')}`;
+      }
+    }
+    return {
+      reply,
+      operations: plan.operations,
+      applied: apply.applied,
+      errors,
+      revision: apply.revision,
+      seq: apply.seq,
+      changed: apply.changed,
+    };
   }
 
   async sendMessage(
@@ -66,53 +112,54 @@ export class ChatService {
     const catalog = buildMcpCatalog(this.hub, surfaceId)!;
     const configuredPlanner = getPlannerInfo();
 
-    let plan: PlannedEdit;
     let planner: ChatProviderInfo = configuredPlanner;
     let fallbackReason: string | undefined;
+    let outcome: EditOutcome;
 
     if (configuredPlanner.mode === 'llm') {
       try {
         const priorHistory = this.hub
           .getChatMessages(surfaceId)
           .filter((item) => item.id !== userMessage.id);
-        plan = await planWithLlm(message, catalog, priorHistory);
+        const result = await runLlmAgent({
+          hub: this.hub,
+          surfaceId,
+          message,
+          catalog,
+          history: priorHistory,
+        });
+        outcome = result;
+        if (result.interrupted) fallbackReason = result.interrupted;
       } catch (error) {
         fallbackReason = error instanceof Error ? error.message : String(error);
-        plan = planLocalEdit(message, catalog);
         planner = {
           mode: 'local',
           configured: true,
           model: 'local-rule-planner',
           ...(configuredPlanner.baseUrl ? { baseUrl: configuredPlanner.baseUrl } : {}),
         };
+        outcome = this.applyLocalPlan(surfaceId, message, catalog);
       }
     } else {
-      plan = planLocalEdit(message, catalog);
+      outcome = this.applyLocalPlan(surfaceId, message, catalog);
     }
 
-    const apply = this.hub.applyChatOperations(surfaceId, plan.operations, 'chat');
-    const errors = [...(plan.validationErrors ?? []), ...apply.errors];
-    let reply = plan.reply;
-    if (errors.length > 0) {
-      if (apply.applied.length > 0) {
-        reply = `${reply}\n\n部分操作未执行：${errors.join('；')}`;
-      } else if (plan.operations.length > 0 || plan.source === 'llm') {
-        reply = `${reply}\n\n未执行：${errors.join('；')}`;
-      }
-    }
     const meta = {
       planner,
-      operations: plan.operations,
-      applied: apply.applied,
-      errors,
-      revision: apply.revision,
-      seq: apply.seq,
+      operations: outcome.operations,
+      applied: outcome.applied,
+      errors: outcome.errors,
+      revision: outcome.revision,
+      seq: outcome.seq,
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(outcome.toolCalls && outcome.toolCalls.length > 0
+        ? { toolCalls: outcome.toolCalls }
+        : {}),
     };
     const assistantMessage = this.hub.appendChatMessage(
       surfaceId,
       'assistant',
-      reply,
+      outcome.reply,
       meta,
     );
 
@@ -123,13 +170,16 @@ export class ChatService {
         surfaceId,
         userMessage,
         assistantMessage,
-        applied: apply.applied,
-        errors,
-        revision: apply.revision,
-        seq: apply.seq,
-        changed: apply.changed,
+        applied: outcome.applied,
+        errors: outcome.errors,
+        revision: outcome.revision,
+        seq: outcome.seq,
+        changed: outcome.changed,
         planner,
         ...(fallbackReason ? { fallbackReason } : {}),
+        ...(outcome.toolCalls && outcome.toolCalls.length > 0
+          ? { toolCalls: outcome.toolCalls }
+          : {}),
       },
     };
   }

@@ -31,11 +31,13 @@ SSE，浏览器端的官方 A2UI React 运行时把消息渲染成 shadcn/ui 风
   数据模型、事件时间线与 DOM 高亮。
 - **对话编辑页面**：`Alt+C`、顶栏「对话」按钮或 ⌘K 命令面板打开非模态对话抽屉，用自然语言实时修改
   当前页面（文案、主题令牌、区块顺序/显隐、待办、重置模板），修改写入 SQLite 并经 SSE 重新渲染。
-  未配置 LLM Key 时使用内置确定性中文/英文指令规划器，配置后自动调用 OpenAI 兼容模型并在失败时回退。
+  配置 LLM 后对话代理把 MCP `tools/list` 通过 function calling 暴露给模型，每个 `tool_calls`
+  都经 MCP `tools/call` 立即落库并广播 SSE，模型调用尚未结束页面就已实时更新；未配置 LLM 时使用
+  内置确定性中文/英文指令规划器，LLM 请求失败时自动回退。
 - **MCP 数据与能力**：`GET /api/mcp` 列出当前 surface 的 `todos` / `ui/*` / 模板布局与可编辑文案节点 /
   图表示例等数据资源，以及 8 个编辑工具的 JSON Schema 与示例指令；对话面板「MCP 数据与能力」标签可
-  搜索节点、一键填入示例。`POST /api/mcp` 提供 JSON-RPC 2.0（MCP）`initialize`、`tools/list`、
-  `tools/call`、`resources/list`、`resources/read`。
+  搜索节点、一键填入示例，助手消息会展示每次 MCP 工具调用及其成功/失败状态。`POST /api/mcp` 提供
+  JSON-RPC 2.0（MCP）`initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`。
 
 ## 快速开始
 
@@ -45,6 +47,10 @@ SSE，浏览器端的官方 A2UI React 运行时把消息渲染成 shadcn/ui 风
 npm install
 npm run dev          # 同时启动 Hono (3000) 与 Vite (5173)，打开 http://localhost:5173
 ```
+
+接入真实 LLM：复制 `.env.example` 为 `.env`，填入 `A2UI_LLM_API_KEY`（OpenAI 或任意
+OpenAI 兼容服务，修改 `A2UI_LLM_BASE_URL` / `A2UI_LLM_MODEL` 即可），重新 `npm run dev`。
+服务端启动时会自动读取 `.env`（不覆盖已存在的环境变量）。不配置时对话编辑使用内置本地规划器。
 
 生产模式：
 
@@ -67,10 +73,12 @@ npm run test:e2e          # jsdom + 真实 Hono/SQLite 的端到端集成测试
 | `PORT` | `3000` | Hono 监听端口 |
 | `A2UI_DB_PATH` | `data/a2ui.db` | SQLite 文件路径 |
 | `A2UI_API_TARGET` | `http://localhost:3000` | Vite 开发代理指向的后端地址 |
-| `A2UI_LLM_API_KEY` | —（也读取 `OPENAI_API_KEY`） | 可选；配置后对话编辑改由 LLM 规划，调用失败自动回退本地规划器 |
-| `A2UI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 Chat Completions 接口地址（请求 `<base>/chat/completions`） |
-| `A2UI_LLM_MODEL` | `gpt-4o-mini` | LLM 模型名 |
-| `A2UI_LLM_TIMEOUT_MS` | `20000` | LLM 请求超时（毫秒） |
+| `A2UI_LLM_API_KEY` | —（也读取 `OPENAI_API_KEY`） | 可选；配置后启用 LLM 对话代理，调用失败时自动回退本地规划器；本地无鉴权端点可留空 |
+| `A2UI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 Chat Completions 接口地址（请求 `<base>/chat/completions`）；只配置它也会启用 LLM 模式（如 Ollama / vLLM） |
+| `A2UI_LLM_ENABLED` | — | 设为 `true` / `1` 强制启用 LLM（仍使用默认地址和模型） |
+| `A2UI_LLM_MODEL` | `gpt-4o-mini` | LLM 模型名，需支持 OpenAI function calling（tools） |
+| `A2UI_LLM_TIMEOUT_MS` | `20000` | 单次 LLM 请求超时（毫秒） |
+| `A2UI_LLM_MAX_ROUNDS` | `8` | LLM 最多工具调用轮次，每轮可返回多个 `tool_calls` |
 
 首次启动会自动建表并写入示例数据（幂等）。服务重启时会保留 `surfaces.components_json` 中经对话
 修改过的模板；`npm run seed` 仍会用代码模板覆盖（`--reset` 同时重置待办）。
@@ -91,11 +99,12 @@ server/
   seed.ts               # 幂等种子脚本（启动保留已编辑模板；npm run seed 重写模板）
   runtime/hub.ts        # SurfaceHub：快照、动作事务、幂等日志、事件回放、SSE 分发、对话操作应用
   chat/operations.ts    # 8 个编辑操作的 Zod 校验（对话/MCP 共用）
-  chat/planner.ts       # 本地确定性指令规划器 + LLM 提示词与响应解析
-  chat/llm.ts           # OpenAI 兼容客户端与 planner 配置
-  chat/service.ts       # 对话历史、规划、事务应用与回复落库
+  chat/planner.ts       # 本地确定性指令规划器 + LLM/MCP agent loop（function calling + 多轮）
+  chat/llm.ts           # OpenAI 兼容 Chat Completions 客户端与 LLM 配置
+  chat/mcp-client.ts    # 进程内 MCP JSON-RPC 客户端（tools/list、tools/call）
+  chat/service.ts       # 对话历史、LLM agent / 本地回退编排与回复落库
   mcp/registry.ts       # MCP 数据/工具目录 + JSON-RPC 2.0 处理器
-  index.ts              # Hono 路由（含 /api/chat、/api/mcp）+ 静态托管
+  index.ts              # Hono 路由（含 /api/chat、/api/mcp）+ 可选 .env 加载 + 静态托管
 src/
   catalog/index.tsx     # catalog 组件的 React 实现（createComponentImplementation）
   catalog/icons.ts      # kebab-case Lucide 图标名映射（约 150 个）
@@ -155,23 +164,32 @@ HTTP 接口：
 - `GET /api/stream?surface=...&since=N` — SSE（`id:` 为 `seq`，`data:` 为信封 JSON）
 - `POST /api/actions` — 动作提交
 - `GET /api/chat?surface=...` — 对话历史与当前规划器信息
-- `POST /api/chat` `{ surfaceId, message }` — 规划并应用修改，返回用户/助手消息、已应用操作、错误与 `revision/seq`
+- `POST /api/chat` `{ surfaceId, message }` — 规划并应用修改，返回用户/助手消息、已应用操作、`toolCalls`、错误与 `revision/seq`
 - `DELETE /api/chat?surface=...` — 清空该 surface 的对话历史
 - `GET /api/mcp?surface=...` — MCP 数据资源、工具 Schema 与可编辑文案节点目录
 - `POST /api/mcp` — MCP JSON-RPC 2.0：`initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`
 
 ## 对话编辑页面与 MCP 能力
 
-对话抽屉（顶栏「对话」、`Alt+C` 或 ⌘K「对话编辑页面」）展示历史消息、每条助手回复已应用的操作与
-校验错误。发送消息后服务端按顺序：
+对话抽屉（顶栏「对话」、`Alt+C` 或 ⌘K「对话编辑页面」）展示历史消息、每次 MCP 工具调用、
+已应用的修改与校验错误。发送消息后服务端按顺序：
 
-1. 把用户消息写入 `chat_messages`；
-2. 由 LLM（配置了 Key）或本地规划器把自然语言转成严格校验的 `operations`；
-3. 在同一个 SQLite 事务中应用操作：修改模板时写 `surfaces.components_json` 并广播
-   `updateComponents`（完整变更节点），主题/UI 状态写入 `surface_ui_state` 并广播
-   `updateDataModel`（`/ui/*`），待办变更广播 `updateDataModel`（`/todos`）；一次批次只递增一次
-   `revision/seq`，事件存入 `events` 供 SSE 回放。失败的操作不会提交，并在回复中列出原因；
-4. 把助手回复与 `meta`（规划器、操作、应用结果、错误、`revision/seq`）写入 `chat_messages`。
+1. 把用户消息写入 `chat_messages`，读取当前页面的 MCP 目录（数据资源、可编辑文案节点、工具 Schema）；
+2. 进入 **LLM agent 模式**（配置了 LLM）或 **本地规划器模式**：
+   - **LLM agent**：服务端通过进程内 MCP JSON-RPC 客户端调用 `tools/list`，把 8 个 MCP 工具转成
+     OpenAI function calling `tools`，连同系统提示（当前区块状态、`/ui/*` 值、待办、全部可编辑节点、
+     MCP 资源 URI）与历史消息发给 `<base>/chat/completions`。模型返回 `tool_calls` 时，逐个经 MCP
+     `tools/call` 执行（与服务端 `POST /api/mcp` 共用同一处理器与校验）并立即提交：每次工具调用
+     独立递增 `revision/seq`、写 `events` 并广播 SSE，因此**页面在模型继续思考时就已经实时重渲染**；
+     工具结果（`applied` / `errors`）回填给模型，模型可修正参数后重试或继续调用，直到返回最终回复
+     （最多 `A2UI_LLM_MAX_ROUNDS` 轮）。同时兼容返回 `{reply, operations}` JSON 的传统模型。
+   - **本地规划器**：未配置 LLM 或 LLM 首次请求失败时，用确定性规则规划操作并在一个事务里应用；
+     若 LLM 在已执行部分 MCP 工具后后续请求失败，已应用的修改会保留并在回复中说明中断原因。
+3. 操作应用：修改模板时写 `surfaces.components_json` 并广播 `updateComponents`（完整变更节点），
+   主题/UI 状态写入 `surface_ui_state` 并广播 `updateDataModel`（`/ui/*`），待办变更广播
+   `updateDataModel`（`/todos`）。失败的操作不会提交，错误会返回给 LLM 或写入回复；
+4. 把助手回复与 `meta`（规划器、操作、应用结果、`toolCalls`、错误、`revision/seq`、回退/中断原因）
+   写入 `chat_messages`；响应同时返回 `toolCalls`，面板在助手消息下展示每次 MCP 调用及状态。
 
 支持的操作（也是 MCP 工具）：
 
@@ -197,8 +215,9 @@ MCP 资源 URI 形如 `a2ui://surfaces/<surfaceId>/<path>`（例如 `.../todos`�
 `把圆角改为 0.75rem`、`把 /ui/radius 设为 0.5`、`隐藏图表区块` / `显示图表区块`、
 `把主题工坊移到图表前面`、`添加待办：…`、`完成待办：…`、`取消完成待办：…`、`删除待办：…`、
 `清空已完成`、`重置页面模板`（也支持对应英文关键词）。无法识别时回复帮助提示。LLM 模式使用
-OpenAI 兼容 `/chat/completions`，系统提示会附带区块状态、`/ui/*` 当前值、待办与全部可编辑节点列表；
-网络/解析失败时自动回退本地规划器，并在响应 `fallbackReason` 与消息 `meta` 中标注。
+OpenAI 兼容 `/chat/completions` + function calling；模型无工具调用但输出 `{ "reply", "operations" }`
+JSON 时作为兼容路径解析。网络错误/超时/响应格式错误时回退本地规划器，并在响应 `fallbackReason` 与
+消息 `meta` 中标注；若已有 MCP 工具修改成功，会保留这些修改并标注为 LLM 后续调用中断。
 
 ## 渲染层
 
@@ -289,6 +308,11 @@ OpenAI 兼容 `/chat/completions`，系统提示会附带区块状态、`/ui/*` 
 - MCP：`GET /api/mcp` 目录（38 个资源、8 个工具、可编辑节点）、JSON-RPC `initialize` /
   `tools/list` / `resources/list` / `resources/read` / `tools/call` 修改页面与参数错误处理、
   对话面板 MCP 标签展示目录、搜索可编辑节点、点击「填入示例」回填对话框；
+- LLM agent + MCP：使用本地 mock OpenAI 服务断言请求携带 MCP `tools/list` 的 8 个工具 schema 与
+  Bearer Key；模型返回多个 `tool_calls`（含一个不存在的节点）时逐个执行 MCP `tools/call`，
+  在前两轮 SSE 事件中实时看到 `updateComponents`（`hero_title`）与 `updateDataModel`（`/ui/accent`），
+  此时页面与 SQLite 已更新且 LLM 最终回复尚未返回；第二轮请求收到每个工具结果（含错误信息），
+  最终响应/历史 `meta` 保留 `toolCalls`、部分成功与校验错误；
 - LLM 回退：配置了 `A2UI_LLM_API_KEY` 但接口不可达时自动使用本地规划器完成编辑并返回 `fallbackReason`。
 
 > 说明：`tests/e2e.tsx` 用轻量 `fetch` 流读取 + 桥接类模拟浏览器的 `EventSource`，

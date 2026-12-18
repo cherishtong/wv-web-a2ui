@@ -28,6 +28,13 @@ export interface AppliedOperation {
   value?: unknown;
 }
 
+export interface ChatToolCallRecord {
+  name: string;
+  arguments: Record<string, unknown>;
+  ok: boolean;
+  error?: string;
+}
+
 export interface ChatMessageMeta {
   planner?: ChatProviderInfo;
   operations?: ChatOperation[];
@@ -36,6 +43,7 @@ export interface ChatMessageMeta {
   revision?: number;
   seq?: number;
   fallbackReason?: string;
+  toolCalls?: ChatToolCallRecord[];
 }
 
 export interface ChatMessageRecord {
@@ -70,6 +78,7 @@ export interface ChatSendResponse {
   changed: boolean;
   planner: ChatProviderInfo;
   fallbackReason?: string;
+  toolCalls?: ChatToolCallRecord[];
 }
 
 export interface ApiErrorBody {

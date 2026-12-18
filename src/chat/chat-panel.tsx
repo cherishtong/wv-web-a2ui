@@ -96,6 +96,30 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
       >
         {message.content}
       </div>
+      {meta?.toolCalls?.length ? (
+        <ul aria-label="MCP 工具调用" className="flex flex-wrap gap-1">
+          {meta.toolCalls.map((call, index) => (
+            <li
+              key={`${call.name}-${index}`}
+              title={
+                call.error
+                  ? call.error
+                  : `arguments: ${JSON.stringify(call.arguments)}`
+              }
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px]',
+                call.ok
+                  ? 'border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                  : 'border-destructive/30 bg-destructive/10 text-destructive',
+              )}
+            >
+              <Wrench aria-hidden="true" className="size-2.5" />
+              {call.name}
+              {call.ok ? ' ✓' : ' ✗'}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {meta?.applied?.length ? (
         <ul aria-label="已应用的修改" className="flex flex-wrap gap-1">
           {meta.applied.map((item, index) => (
@@ -118,7 +142,9 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
       ) : null}
       {meta?.fallbackReason ? (
         <p className="text-[10px] text-amber-600 dark:text-amber-400">
-          LLM 调用失败，已回退到本地规划器：{meta.fallbackReason}
+          {meta?.planner?.mode === 'llm'
+            ? `LLM 后续调用中断，已应用的 MCP 工具修改仍保留：${meta.fallbackReason}`
+            : `LLM 调用失败，已回退到本地规划器：${meta.fallbackReason}`}
         </p>
       ) : null}
     </div>
@@ -593,7 +619,11 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                     正在加载对话记录…
                   </p>
                 ) : null}
-                {!historyLoading && !historyError && messages.length === 0 ? (
+                {!historyLoading &&
+                !historyError &&
+                messages.length === 0 &&
+                !pendingUser &&
+                !sending ? (
                   <div className="flex flex-col gap-3 rounded-xl border border-dashed bg-muted/20 p-3">
                     <div className="flex items-center gap-1.5 text-xs font-medium">
                       <Sparkles aria-hidden="true" className="size-3.5 text-primary" />
@@ -601,7 +631,8 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                     </div>
                     <p className="text-xs leading-relaxed text-muted-foreground">
                       描述你想改的文案、主题、区块顺序或待办；修改会写入 SQLite，并通过 SSE
-                      立即重新渲染页面。未配置 LLM Key 时使用内置本地规划器。
+                      立即重新渲染页面。对话代理会把 MCP 工具暴露给 LLM，模型通过 MCP
+                      tools/call 实时修改页面；未配置 LLM 时使用内置本地规划器。
                     </p>
                     <div className="flex flex-col gap-1.5">
                       <span className="font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
@@ -639,7 +670,9 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                     className="mr-auto flex items-center gap-2 rounded-xl rounded-bl-sm border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
                   >
                     <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                    正在规划并应用修改…
+                    {planner?.mode === 'llm'
+                      ? 'LLM 正在通过 MCP 工具生成并实时应用修改…'
+                      : '正在规划并应用修改…'}
                   </div>
                 ) : null}
                 {sendError ? (
@@ -773,8 +806,8 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                       MCP 工具能力（{catalog.tools.length}）
                     </h3>
                     <p className="text-xs leading-relaxed text-muted-foreground">
-                      对话规划器与 MCP tools/call
-                      共用这些工具；点击「填入示例」可把示例指令放进对话框再修改或发送。
+                      对话代理通过 function calling 把 MCP tools/list 暴露给 LLM；模型每次调用
+                      MCP tools/call 都会立即写入 SQLite 并经 SSE 渲染页面。点击「填入示例」可把示例指令放进对话框再修改或发送。
                     </p>
                     {catalog.tools.map((tool) => (
                       <ToolCard key={tool.name} tool={tool} onPick={() => useSample(tool.samplePrompt)} />

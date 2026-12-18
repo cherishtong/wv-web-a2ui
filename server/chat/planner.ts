@@ -1,13 +1,17 @@
 /**
  * Natural-language planning for the chat editor.
  *
- * `planWithLlm` optionally calls an OpenAI-compatible model with a strict JSON
- * contract; `planLocalEdit` is the deterministic fallback that also powers the
- * app without any API key configured.
+ * `runLlmAgent` drives an OpenAI-compatible model with real MCP tool calling:
+ * MCP `tools/list` is exposed to the model as function tools and each
+ * `tool_calls` item is executed through MCP `tools/call`, so every edit is
+ * applied to SQLite + broadcast over SSE immediately. `planLocalEdit` is the
+ * deterministic fallback used when no LLM is configured or the call fails.
  */
 import type {
+  AppliedOperation,
   ChatMessageRecord,
   ChatOperation,
+  ChatToolCallRecord,
   McpCatalogResponse,
 } from '../../shared/chat';
 import {
@@ -19,8 +23,10 @@ import {
   type SectionId,
   type UiPrimitive,
 } from '../../shared/surface';
-import { parseOperations } from './operations';
-import { requestLlmPlan } from './llm';
+import type { SurfaceHub } from '../runtime/hub';
+import { getLlmConfig, requestChatCompletion } from './llm';
+import { callMcpTool, listMcpTools } from './mcp-client';
+import { parseOperations, toolCallToOperation } from './operations';
 
 export interface PlannedEdit {
   reply: string;
@@ -502,19 +508,14 @@ function compactNodeText(text: string): string {
 }
 
 export function buildLlmSystemPrompt(catalog: McpCatalogResponse): string {
-  const sections = [
-    ...new Set(catalog.dataSources.find((source) => source.id === 'template_layout')?.resources[0]?.value != null
-      ? (catalog.dataSources.find((source) => source.id === 'template_layout')!.resources[0].value as Array<{
-          sectionId: string;
-          title: string;
-          visible: boolean;
-          order: number | null;
-        }>).map(
-          (section) =>
-            `${section.sectionId} (${section.title}) ${section.visible ? `显示 · 第 ${(section.order ?? 0) + 1} 位` : '隐藏'}`,
-        )
-      : []),
-  ];
+  const layoutResource = catalog.dataSources.find((source) => source.id === 'template_layout')
+    ?.resources[0]?.value as
+    | Array<{ sectionId: string; title: string; visible: boolean; order: number | null }>
+    | undefined;
+  const sections = (layoutResource ?? []).map(
+    (section) =>
+      `${section.sectionId} (${section.title}) ${section.visible ? `显示 · 第 ${(section.order ?? 0) + 1} 位` : '隐藏'}`,
+  );
 
   const editable = catalog.editableTexts
     .map((item) => {
@@ -539,46 +540,371 @@ export function buildLlmSystemPrompt(catalog: McpCatalogResponse): string {
   const todos = (todosValue ?? [])
     .map((todo) => `- ${todo.id}: ${todo.title}${todo.done ? ' (已完成)' : ''}`)
     .join('\n');
+  const resourceUris = catalog.dataSources
+    .flatMap((source) => source.resources)
+    .map((resource) => resource.uri)
+    .slice(0, 12)
+    .join(', ');
 
   return [
-    '你是 a2ui/ui 的页面编辑代理。当前页面是一棵保存在 SQLite 中的 A2UI v1.0 模板，通过 SSE 实时渲染。',
-    '你只能通过下面的工具修改页面，必须严格输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字：',
-    '{"reply": "给用户的简短中文说明", "operations": [ /* 按顺序执行的操作，每项包含 type 与参数 */ ]}',
-    '可用工具（operations 中每项就是 { "type": 工具名, ...参数 }）：',
+    '你是 a2ui/ui 的页面编辑代理。当前页面是一棵保存在 SQLite 中的 A2UI v1.0 模板，浏览器通过 SSE 实时渲染。',
+    '你可以直接调用通过 function calling 提供的 MCP 工具；每次工具调用都会立即写入 SQLite、递增 revision/seq 并通过 SSE 广播，因此页面会实时重渲染。',
+    '工作方式：先理解用户想生成或修改什么；需要改动页面时必须调用一个或多个 MCP 工具；根据 tool 返回的 applied / errors 判断是否成功；如果参数有误可以修正后重试；全部完成后用简短中文总结做了哪些修改。',
+    '不要编造 nodeId、sectionId、待办或字段；工具返回错误且无法修正时，如实向用户说明。',
+    '当前页面的 MCP 数据与工具概览（实际工具 Schema 由请求的 tools 参数提供，工具名与这里一致）：',
     JSON.stringify(tools, null, 2),
     `区块顺序与可见性（sectionId 必须是这些值之一）：${sectionIds.join(', ')}`,
-    `当前区块状态：${sections.join('；')}`,
+    `当前区块状态：${sections.join('；') || '（默认全部显示）'}`,
     `UI 状态路径：${uiCurrent}`,
     `可用枚举：base=${UI_BASE_VALUES.join('/')}，accent=${UI_ACCENT_VALUES.join('/')}，radius 为 0–1.5 的小数（rem）`,
     `当前待办：\n${todos || '（空）'}`,
-    `可编辑的静态文案节点（编辑时只能使用这里出现的 nodeId）：\n${editable}`,
+    `可编辑的静态文案节点（edit_text 只能使用这里出现的 nodeId）：\n${editable}`,
+    `MCP 资源 URI 示例（由服务端 resources/read 读取）：${resourceUris}`,
     '规则：',
-    '1. 找不到目标节点/区块/待办时不要编造，返回空 operations，并在 reply 里说明原因。',
-    '2. edit_text 必须给出完整的 text 新文案，不要只给替换片段。',
-    '3. 一条用户消息可以返回多个 operations，它们会在同一个事务里按顺序应用。',
-    '4. 不要输出工具之外的字段，不要输出任意 JSON 补丁，不要编造工具。',
+    '1. edit_text 必须给出完整的 text 新文案，不要只给替换片段；找不到节点时不要编造。',
+    '2. 一次可以调用多个 MCP 工具；同一轮返回的多个 tool_calls 会按顺序逐个执行，每个都会立即生效并触发 SSE 重渲染。',
+    '3. set_section_visible / move_section 只调整 root.children 中的顶层区块；隐藏区块的组件节点仍保留在模板中。',
+    '4. reset_template 会恢复默认模板、区块顺序并重置 /ui/* 状态，仅在用户明确要求重置时使用。',
+    '5. 用户只是询问页面信息时，可以读取下面的上下文直接回答，不要无意义地调用工具。',
   ].join('\n\n');
 }
 
-export async function planWithLlm(
-  message: string,
-  catalog: McpCatalogResponse,
-  history: ChatMessageRecord[],
-): Promise<PlannedEdit> {
-  const raw = await requestLlmPlan({
-    message,
-    systemPrompt: buildLlmSystemPrompt(catalog),
-    history: history.map((item) => ({ role: item.role, content: item.content })),
-  });
-  const reply =
-    typeof raw.reply === 'string' && raw.reply.trim()
-      ? raw.reply.trim()
-      : '已为你规划页面修改。';
-  const parsed = parseOperations(raw.operations ?? []);
-  return {
-    reply,
-    operations: parsed.operations,
-    validationErrors: parsed.errors.length > 0 ? parsed.errors : undefined,
-    source: 'llm',
-  };
+export interface LlmAgentResult {
+  reply: string;
+  operations: ChatOperation[];
+  applied: AppliedOperation[];
+  errors: string[];
+  changed: boolean;
+  revision: number;
+  seq: number;
+  toolCalls: ChatToolCallRecord[];
+  /** Set when the model failed after some MCP tool calls already ran. */
+  interrupted?: string;
+}
+
+function extractAssistantText(message: any): string {
+  const content = message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part.text === 'string') return part.text;
+        return '';
+      })
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+function parseLegacyContent(content: string): Record<string, unknown> | null {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('```')) return null;
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+  const body = (fenced ? fenced[1] : trimmed).trim();
+  if (!body.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(body);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      ('operations' in parsed || 'reply' in parsed)
+    ) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* not a legacy JSON plan */
+  }
+  return null;
+}
+
+/**
+ * Agent loop: exposes MCP `tools/list` to the LLM as OpenAI function tools,
+ * executes every tool call via MCP `tools/call` (live SQLite + SSE) and feeds
+ * the MCP result back to the model until it returns a final answer.
+ */
+export async function runLlmAgent(input: {
+  hub: SurfaceHub;
+  surfaceId: string;
+  message: string;
+  catalog: McpCatalogResponse;
+  history: ChatMessageRecord[];
+}): Promise<LlmAgentResult> {
+  const { hub, surfaceId, message, catalog, history } = input;
+  const config = getLlmConfig();
+  if (!config.enabled) throw new Error('未配置 LLM');
+
+  const mcpTools = listMcpTools(hub, surfaceId);
+  const openAiTools = mcpTools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: [tool.annotations?.title, tool.description]
+        .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+        .join('：'),
+      parameters: tool.inputSchema,
+    },
+  }));
+
+  const messages: Array<Record<string, unknown>> = [
+    { role: 'system', content: buildLlmSystemPrompt(catalog) },
+    ...history.slice(-10).map((item) => ({ role: item.role, content: item.content })),
+    { role: 'user', content: message },
+  ];
+
+  const initial = hub.getSurfaceContext(surfaceId);
+  let revision = initial?.revision ?? 0;
+  let seq = initial?.seq ?? 0;
+  let changed = false;
+  const operations: ChatOperation[] = [];
+  const applied: AppliedOperation[] = [];
+  const errors: string[] = [];
+  const toolCalls: ChatToolCallRecord[] = [];
+  let executedToolCalls = 0;
+  let rounds = 0;
+
+  while (rounds < config.maxRounds) {
+    rounds += 1;
+    let payload: any;
+    try {
+      payload = await requestChatCompletion({
+        messages,
+        tools: openAiTools,
+        tool_choice: 'auto',
+        temperature: 0.2,
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (executedToolCalls > 0) {
+        return {
+          reply: [
+            applied.length > 0
+              ? `已通过 MCP 工具应用部分修改：${applied.map((item) => item.summary).join('；')}。`
+              : 'LLM 已开始调用 MCP 工具，但尚未产生页面变更。',
+            `后续 LLM 请求失败：${reason}`,
+          ].join('\n\n'),
+          operations,
+          applied,
+          errors,
+          changed,
+          revision,
+          seq,
+          toolCalls,
+          interrupted: reason,
+        };
+      }
+      throw error;
+    }
+
+    const assistantMessage = payload?.choices?.[0]?.message;
+    if (!assistantMessage || typeof assistantMessage !== 'object') {
+      throw new Error('LLM 响应缺少 choices[0].message');
+    }
+    const content = extractAssistantText(assistantMessage);
+    const rawToolCalls = Array.isArray(assistantMessage.tool_calls)
+      ? assistantMessage.tool_calls
+      : [];
+
+    if (rawToolCalls.length > 0) {
+      const normalizedCalls = rawToolCalls.map((call: any, index: number) => {
+        const rawName = call?.function?.name ?? call?.name;
+        const rawArgs = call?.function?.arguments ?? call?.arguments;
+        return {
+          id:
+            typeof call?.id === 'string' && call.id.trim()
+              ? call.id
+              : `call_${rounds}_${index}`,
+          type: 'function',
+          function: {
+            name: typeof rawName === 'string' ? rawName : '',
+            arguments:
+              typeof rawArgs === 'string'
+                ? rawArgs
+                : JSON.stringify(rawArgs && typeof rawArgs === 'object' ? rawArgs : {}),
+          },
+        };
+      });
+      messages.push({
+        role: 'assistant',
+        content: content || null,
+        tool_calls: normalizedCalls,
+      });
+
+      for (const call of normalizedCalls) {
+        executedToolCalls += 1;
+        const name = call.function.name;
+        let args: Record<string, unknown> = {};
+        let parseError: string | null = null;
+        try {
+          const raw = call.function.arguments.trim();
+          const parsed = raw ? JSON.parse(raw) : {};
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            parseError = '工具参数必须是 JSON 对象';
+          } else {
+            args = parsed as Record<string, unknown>;
+          }
+        } catch (error) {
+          parseError = `工具参数不是合法 JSON：${error instanceof Error ? error.message : String(error)}`;
+        }
+
+        const record: ChatToolCallRecord = { name, arguments: args, ok: false };
+        let toolContent: string;
+
+        if (parseError) {
+          record.error = parseError;
+          errors.push(`${name || '未知工具'}：${parseError}`);
+          toolContent = JSON.stringify({ ok: false, error: parseError });
+        } else {
+          const parsedOperation = toolCallToOperation(name, args);
+          if (parsedOperation.ok) operations.push(parsedOperation.operation);
+          const rpc = callMcpTool(hub, surfaceId, name, args);
+          if (!rpc.ok) {
+            const messageText = rpc.error?.message ?? 'MCP tools/call 失败';
+            record.error = messageText;
+            errors.push(`${name || '未知工具'}：${messageText}`);
+            toolContent = JSON.stringify({
+              ok: false,
+              error: {
+                code: rpc.error?.code ?? -32603,
+                message: messageText,
+              },
+            });
+          } else {
+            const result = rpc.result as any;
+            const structured = result?.structuredContent;
+            const structuredErrors = Array.isArray(structured?.errors)
+              ? (structured.errors as unknown[]).map(String)
+              : [];
+            const appliedCount = Array.isArray(structured?.applied)
+              ? structured.applied.length
+              : 0;
+            const isError =
+              Boolean(result?.isError) || (structuredErrors.length > 0 && appliedCount === 0);
+            record.ok = !isError;
+            if (typeof structured?.revision === 'number') revision = structured.revision;
+            if (typeof structured?.seq === 'number') seq = structured.seq;
+            if (structured?.changed) changed = true;
+            if (Array.isArray(structured?.applied)) {
+              applied.push(...(structured.applied as AppliedOperation[]));
+            }
+            if (structuredErrors.length > 0) {
+              record.error = structuredErrors.join('；');
+              errors.push(`${name}：${record.error}`);
+            }
+            if (!record.ok && !record.error) record.error = '工具执行失败';
+            const text = Array.isArray(result?.content)
+              ? result.content
+                  .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
+                  .join('')
+              : '';
+            toolContent = JSON.stringify({
+              ok: !isError,
+              summary: text,
+              applied: structured?.applied ?? [],
+              errors: structuredErrors,
+              changed: Boolean(structured?.changed),
+              revision: structured?.revision,
+              seq: structured?.seq,
+            });
+          }
+        }
+
+        toolCalls.push(record);
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: toolContent,
+        });
+      }
+      continue;
+    }
+
+    if (content) {
+      // Compatibility path for models/providers that answer with the legacy
+      // JSON contract `{ reply, operations }` instead of tool_calls.
+      const legacy = parseLegacyContent(content);
+      if (legacy) {
+        const parsed = parseOperations(legacy.operations ?? []);
+        let legacyReply =
+          typeof legacy.reply === 'string' && legacy.reply.trim()
+            ? legacy.reply.trim()
+            : '已为你规划页面修改。';
+        const legacyErrors = [...parsed.errors];
+        operations.push(...parsed.operations);
+        if (parsed.operations.length > 0) {
+          const apply = hub.applyChatOperations(surfaceId, parsed.operations, 'chat');
+          applied.push(...apply.applied);
+          legacyErrors.push(...apply.errors);
+          revision = apply.revision;
+          seq = apply.seq;
+          changed = changed || apply.changed;
+          if (legacyErrors.length > 0) {
+            legacyReply =
+              apply.applied.length > 0
+                ? `${legacyReply}\n\n部分操作未执行：${legacyErrors.join('；')}`
+                : `${legacyReply}\n\n未执行：${legacyErrors.join('；')}`;
+          }
+        } else if (legacyErrors.length > 0) {
+          legacyReply = `${legacyReply}\n\n未执行：${legacyErrors.join('；')}`;
+        }
+        errors.push(...legacyErrors);
+        return {
+          reply: legacyReply,
+          operations,
+          applied,
+          errors,
+          changed,
+          revision,
+          seq,
+          toolCalls,
+        };
+      }
+      return {
+        reply: content,
+        operations,
+        applied,
+        errors,
+        changed,
+        revision,
+        seq,
+        toolCalls,
+      };
+    }
+
+    if (executedToolCalls > 0) {
+      return {
+        reply:
+          applied.length > 0
+            ? `已通过 MCP 工具完成修改：${applied.map((item) => item.summary).join('；')}。`
+            : '已处理完成，但未产生页面变更。',
+        operations,
+        applied,
+        errors,
+        changed,
+        revision,
+        seq,
+        toolCalls,
+      };
+    }
+    throw new Error('LLM 返回了空消息');
+  }
+
+  if (executedToolCalls > 0) {
+    return {
+      reply:
+        applied.length > 0
+          ? `已达到最大工具调用轮次，已应用：${applied.map((item) => item.summary).join('；')}。`
+          : '已达到最大工具调用轮次，未产生页面变更。',
+      operations,
+      applied,
+      errors,
+      changed,
+      revision,
+      seq,
+      toolCalls,
+    };
+  }
+  throw new Error(`LLM 超过最大工具调用轮次（${config.maxRounds}）`);
 }

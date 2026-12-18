@@ -1,7 +1,7 @@
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ActionRequest, ServerEnvelope } from '../shared/protocol';
 import { ChatService } from './chat/service';
@@ -9,6 +9,33 @@ import { getDatabase } from './db';
 import { buildMcpCatalog, handleMcpRpc } from './mcp/registry';
 import { seedDatabase } from './seed';
 import { SurfaceHub } from './runtime/hub';
+
+/** Load optional `.env` without overriding variables already present in the environment. */
+function loadDotEnv(): void {
+  const envPath = resolve(process.cwd(), '.env');
+  if (!existsSync(envPath)) return;
+  try {
+    for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+      if (!match) continue;
+      const [, key, rawValue] = match;
+      if (process.env[key] !== undefined) continue;
+      let value = rawValue.trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1);
+      }
+      process.env[key] = value;
+    }
+  } catch {
+    /* malformed .env should not prevent startup */
+  }
+}
+loadDotEnv();
 
 const db = getDatabase();
 seedDatabase(db, { preserveTemplate: true });

@@ -463,6 +463,7 @@ export function handleMcpRpc(
   hub: SurfaceHub,
   payload: unknown,
   querySurface?: string,
+  options: { source?: string } = {},
 ): { status: number; body: JsonRpcResponse | null } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
@@ -519,7 +520,7 @@ export function handleMcpRpc(
     }
     const parsed = toolCallToOperation(name, args);
     if (!parsed.ok) return { status: 200, body: rpcError(id, -32602, parsed.error) };
-    const result = hub.applyChatOperations(surfaceId, [parsed.operation], 'mcp');
+    const result = hub.applyChatOperations(surfaceId, [parsed.operation], options.source ?? 'mcp');
     const changedText = result.applied.map((item) => item.summary).join('；');
     const errorText = result.errors.join('；');
     const text = errorText
