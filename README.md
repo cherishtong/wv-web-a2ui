@@ -29,6 +29,13 @@ SSE，浏览器端的官方 A2UI React 运行时把消息渲染成 shadcn/ui 风
   浅色/深色/跟随系统切换、调试器入口；页脚与 CTA 使用固定深色面板（深色模式下也保持可读）。
 - **实时调试器**：`Alt+D`、页面右上角「调试器」按钮或 `?debug=1` 打开非模态面板，查看组件树、
   数据模型、事件时间线与 DOM 高亮。
+- **对话编辑页面**：`Alt+C`、顶栏「对话」按钮或 ⌘K 命令面板打开非模态对话抽屉，用自然语言实时修改
+  当前页面（文案、主题令牌、区块顺序/显隐、待办、重置模板），修改写入 SQLite 并经 SSE 重新渲染。
+  未配置 LLM Key 时使用内置确定性中文/英文指令规划器，配置后自动调用 OpenAI 兼容模型并在失败时回退。
+- **MCP 数据与能力**：`GET /api/mcp` 列出当前 surface 的 `todos` / `ui/*` / 模板布局与可编辑文案节点 /
+  图表示例等数据资源，以及 8 个编辑工具的 JSON Schema 与示例指令；对话面板「MCP 数据与能力」标签可
+  搜索节点、一键填入示例。`POST /api/mcp` 提供 JSON-RPC 2.0（MCP）`initialize`、`tools/list`、
+  `tools/call`、`resources/list`、`resources/read`。
 
 ## 快速开始
 
@@ -60,8 +67,13 @@ npm run test:e2e          # jsdom + 真实 Hono/SQLite 的端到端集成测试
 | `PORT` | `3000` | Hono 监听端口 |
 | `A2UI_DB_PATH` | `data/a2ui.db` | SQLite 文件路径 |
 | `A2UI_API_TARGET` | `http://localhost:3000` | Vite 开发代理指向的后端地址 |
+| `A2UI_LLM_API_KEY` | —（也读取 `OPENAI_API_KEY`） | 可选；配置后对话编辑改由 LLM 规划，调用失败自动回退本地规划器 |
+| `A2UI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 Chat Completions 接口地址（请求 `<base>/chat/completions`） |
+| `A2UI_LLM_MODEL` | `gpt-4o-mini` | LLM 模型名 |
+| `A2UI_LLM_TIMEOUT_MS` | `20000` | LLM 请求超时（毫秒） |
 
-首次启动会自动建表并写入示例数据（幂等）。
+首次启动会自动建表并写入示例数据（幂等）。服务重启时会保留 `surfaces.components_json` 中经对话
+修改过的模板；`npm run seed` 仍会用代码模板覆盖（`--reset` 同时重置待办）。
 
 ## 目录结构
 
@@ -69,21 +81,29 @@ npm run test:e2e          # jsdom + 真实 Hono/SQLite 的端到端集成测试
 shared/
   catalog.ts            # 37 个 shadcn catalog 组件的严格 Zod API 定义 + 模板校验（前后端共用）
   protocol.ts           # 快照 / 动作请求 / SSE 信封类型
+  surface.ts            # UI 默认状态、顶层区块顺序与别名、主题枚举
+  chat.ts               # 对话操作 / 消息 / MCP 能力目录类型
 server/
-  db.ts                 # better-sqlite3 连接与建表迁移
+  db.ts                 # better-sqlite3 连接与建表迁移（surfaces/actions/todos/events/ui/chat）
   templates/builder.ts  # TemplateBuilder：声明组件节点、严格去重、组装模板
   templates/todo.ts     # 组装 Hero ~ Footer 全部区块并逐节点 Zod 校验
   templates/sections/   # hero/dashboard/components/blocks/charts/themes/protocol/cta-footer
-  seed.ts               # 幂等种子脚本（npm run seed）
-  runtime/hub.ts        # SurfaceHub：快照、动作事务、幂等日志、事件回放、SSE 分发
-  index.ts              # Hono 路由 + 静态托管
+  seed.ts               # 幂等种子脚本（启动保留已编辑模板；npm run seed 重写模板）
+  runtime/hub.ts        # SurfaceHub：快照、动作事务、幂等日志、事件回放、SSE 分发、对话操作应用
+  chat/operations.ts    # 8 个编辑操作的 Zod 校验（对话/MCP 共用）
+  chat/planner.ts       # 本地确定性指令规划器 + LLM 提示词与响应解析
+  chat/llm.ts           # OpenAI 兼容客户端与 planner 配置
+  chat/service.ts       # 对话历史、规划、事务应用与回复落库
+  mcp/registry.ts       # MCP 数据/工具目录 + JSON-RPC 2.0 处理器
+  index.ts              # Hono 路由（含 /api/chat、/api/mcp）+ 静态托管
 src/
   catalog/index.tsx     # catalog 组件的 React 实现（createComponentImplementation）
   catalog/icons.ts      # kebab-case Lucide 图标名映射（约 150 个）
   a2ui/runtime.ts       # SurfaceRuntime：快照/SSE 连接、乐观意图、回滚、重同步、调试事件
   a2ui/client.ts        # 单例运行时（StrictMode 安全的幂等启动）
+  chat/chat-panel.tsx   # 非模态对话抽屉 + MCP 数据/能力浏览
   debug/                # 实时调试器：组件树、数据模型、事件时间线、DOM 高亮
-  shell/                # 应用外壳：顶栏、移动导航、⌘K 命令面板、主题切换、调试器入口
+  shell/                # 应用外壳：顶栏、移动导航、⌘K 命令面板、主题切换、调试器/对话入口
   ui/                   # shadcn 风格基础组件（Button/Input/Checkbox/Switch/Slider/Select…
                         #   以及 CodeBlock、Charts、ThemePreview、Accordion、Alert 等）
   styles/index.css      # Tailwind v4 + shadcn 设计令牌（OKLCH，浅色/深色）
@@ -134,6 +154,51 @@ HTTP 接口：
 - `GET /api/surfaces/:surfaceId/snapshot` — 重同步快照
 - `GET /api/stream?surface=...&since=N` — SSE（`id:` 为 `seq`，`data:` 为信封 JSON）
 - `POST /api/actions` — 动作提交
+- `GET /api/chat?surface=...` — 对话历史与当前规划器信息
+- `POST /api/chat` `{ surfaceId, message }` — 规划并应用修改，返回用户/助手消息、已应用操作、错误与 `revision/seq`
+- `DELETE /api/chat?surface=...` — 清空该 surface 的对话历史
+- `GET /api/mcp?surface=...` — MCP 数据资源、工具 Schema 与可编辑文案节点目录
+- `POST /api/mcp` — MCP JSON-RPC 2.0：`initialize`、`tools/list`、`tools/call`、`resources/list`、`resources/read`
+
+## 对话编辑页面与 MCP 能力
+
+对话抽屉（顶栏「对话」、`Alt+C` 或 ⌘K「对话编辑页面」）展示历史消息、每条助手回复已应用的操作与
+校验错误。发送消息后服务端按顺序：
+
+1. 把用户消息写入 `chat_messages`；
+2. 由 LLM（配置了 Key）或本地规划器把自然语言转成严格校验的 `operations`；
+3. 在同一个 SQLite 事务中应用操作：修改模板时写 `surfaces.components_json` 并广播
+   `updateComponents`（完整变更节点），主题/UI 状态写入 `surface_ui_state` 并广播
+   `updateDataModel`（`/ui/*`），待办变更广播 `updateDataModel`（`/todos`）；一次批次只递增一次
+   `revision/seq`，事件存入 `events` 供 SSE 回放。失败的操作不会提交，并在回复中列出原因；
+4. 把助手回复与 `meta`（规划器、操作、应用结果、错误、`revision/seq`）写入 `chat_messages`。
+
+支持的操作（也是 MCP 工具）：
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `edit_text` | `{ nodeId, text }` | 修改节点的静态 `text` 或 `label`（如 `hero_title`、`cta_title`） |
+| `set_ui_state` | `{ path, value }` | 写 `/ui/*`，校验枚举/数值/布尔类型（如 accent、base、radius、role） |
+| `set_section_visible` | `{ sectionId, visible }` | 在 `root.children` 中显示/隐藏顶层区块，节点仍保留在模板里 |
+| `move_section` | `{ sectionId, before? , after? }` | 调整已显示区块顺序 |
+| `add_todo` | `{ title }` | 添加待办并广播 `/todos` |
+| `set_todo_done` | `{ id?, title?, done }` | 按 id 或标题/片段匹配并设置完成状态 |
+| `delete_todo` | `{ id?, title? }` | 按 id 或标题/片段匹配并删除 |
+| `reset_template` | `{}` | 用代码模板重写 `components_json`，清空 `/ui/*` 覆盖并恢复默认顺序/文案/主题 |
+
+MCP 资源 URI 形如 `a2ui://surfaces/<surfaceId>/<path>`（例如 `.../todos`、`.../ui/accent`、
+`.../template/editable-texts`、`.../template/sections`、`.../demo/charts/traffic`）。
+`GET /api/mcp` 是面板使用的同一份目录：数据分组（`todos`、`ui_state`、`template_layout`、
+`template_texts`、`demo_charts`、`demo_content`）、工具 JSON Schema、`editableTexts`，以及当前
+规划器信息与 `revision/seq`。
+
+本地规划器（无需任何 Key）识别常见中英文指令：`把 hero_title 的文案改成「…」`、
+`把主标题改成「…」`、`把「旧文案」改为「新文案」`、`把强调色换成 emerald`、`把基础色改为 slate`、
+`把圆角改为 0.75rem`、`把 /ui/radius 设为 0.5`、`隐藏图表区块` / `显示图表区块`、
+`把主题工坊移到图表前面`、`添加待办：…`、`完成待办：…`、`取消完成待办：…`、`删除待办：…`、
+`清空已完成`、`重置页面模板`（也支持对应英文关键词）。无法识别时回复帮助提示。LLM 模式使用
+OpenAI 兼容 `/chat/completions`，系统提示会附带区块状态、`/ui/*` 当前值、待办与全部可编辑节点列表；
+网络/解析失败时自动回退本地规划器，并在响应 `fallbackReason` 与消息 `meta` 中标注。
 
 ## 渲染层
 
@@ -154,6 +219,8 @@ HTTP 接口：
   可选浅色 / 深色 / 跟随系统，并跨标签页同步。`ThemePreview` 随站点深浅色选择对应的中性色面板。
 - 顶栏「⌘K 搜索文档…」打开命令面板：支持过滤、方向键导航、Enter 跳转区块、切换主题与打开调试器。
 - 输入框回车做了 IME 保护（`isComposing` / `keyCode === 229`），中文拼音选词时不会误提交。
+- 对话抽屉与调试器互斥打开（避免右侧面板重叠），对话面板打开时页面仍可交互；工具栏按钮支持
+  `aria-pressed`，抽屉标签 `对话` / `MCP 数据与能力` 分别用 `role="tab"` 与 `role="tabpanel"`。
 
 ## 主题工坊与交互
 
@@ -213,7 +280,16 @@ HTTP 接口：
 - 展示页模板：9 个区块全部渲染、DataTable 5 行与进度/头像/徽标、面积图/环形图/柱状图/迷你趋势线 SVG、
   组件 Tabs 与协议代码 Tabs 的切换写回 `/ui/tabDemo` 与 `/ui/codeTab` 且只挂载当前面板、
   Accordion 单开行为、共享 `/ui/notifications` 绑定的 Switch、ColorSwatches / Slider / Select
-  写入并驱动 `ThemePreview` 令牌更新（Select 通过键盘选择选项）。
+  写入并驱动 `ThemePreview` 令牌更新（Select 通过键盘选择选项）；
+- 对话编辑：打开抽屉加载历史与规划器信息、Shift+Enter 不发送、Enter 发送文案修改并经 SSE
+  `updateComponents` 重渲染、强调色（`updateDataModel /ui/accent`）与直接 `/ui/radius` 修改驱动
+  `ThemePreview`、非法操作返回校验错误且不改变状态、区块隐藏/显示/移动修改 `root.children`
+  且隐藏区块节点保留在模板中、待办新增/完成/删除与「清空已完成」批量操作、对话 API 校验
+  （空消息 400 / 不存在页面 404）、`reset_template` 恢复原始组件与 `/ui/*` 默认值、对话历史落库与清空；
+- MCP：`GET /api/mcp` 目录（38 个资源、8 个工具、可编辑节点）、JSON-RPC `initialize` /
+  `tools/list` / `resources/list` / `resources/read` / `tools/call` 修改页面与参数错误处理、
+  对话面板 MCP 标签展示目录、搜索可编辑节点、点击「填入示例」回填对话框；
+- LLM 回退：配置了 `A2UI_LLM_API_KEY` 但接口不可达时自动使用本地规划器完成编辑并返回 `fallbackReason`。
 
 > 说明：`tests/e2e.tsx` 用轻量 `fetch` 流读取 + 桥接类模拟浏览器的 `EventSource`，
 > 因为 jsdom 本身不提供 EventSource。真实浏览器中的 SSE 行为由 `server/index.ts` 的原生实现保证。

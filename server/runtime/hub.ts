@@ -16,9 +16,35 @@ import type {
   ServerEnvelope,
   SurfaceSnapshot,
 } from '../../shared/protocol';
+import type {
+  AppliedOperation,
+  ChatMessageMeta,
+  ChatMessageRecord,
+  ChatOperation,
+} from '../../shared/chat';
+import {
+  SECTION_ORDER,
+  UI_ACCENT_VALUES,
+  UI_BASE_VALUES,
+  UI_DEFAULTS,
+  type SectionId,
+  type UiPrimitive,
+} from '../../shared/surface';
+import { validateComponentNode } from '../../shared/catalog';
+import type { WireComponent } from '../templates/builder';
+import { buildTodoTemplate } from '../templates/todo';
 
 const EVENT_RETENTION = 200;
 const MAX_TITLE_LENGTH = 200;
+
+function truncateText(text: string, max = 28): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  return singleLine.length > max ? `${singleLine.slice(0, max)}…` : singleLine;
+}
+
+function formatTodoRef(ref: { id?: string; title?: string }): string {
+  return ref.id ?? ref.title ?? '未命名待办';
+}
 
 interface SurfaceRow {
   surface_id: string;
@@ -39,6 +65,24 @@ export interface Todo {
   id: string;
   title: string;
   done: boolean;
+}
+
+export interface SurfaceContext {
+  surfaceId: string;
+  route: string;
+  revision: number;
+  seq: number;
+  components: WireComponent[];
+  data: Record<string, unknown>;
+}
+
+export interface ChatApplyResult {
+  changed: boolean;
+  applied: AppliedOperation[];
+  errors: string[];
+  revision: number;
+  seq: number;
+  surfaceId: string;
 }
 
 type Subscriber = (envelope: ServerEnvelope) => void;
@@ -95,7 +139,10 @@ export class SurfaceHub {
     return rows.map((row) => ({ id: row.id, title: row.title, done: row.done === 1 }));
   }
 
-  private buildData(todos: Todo[]): Record<string, unknown> {
+  private buildData(
+    todos: Todo[],
+    uiOverrides: Record<string, UiPrimitive>,
+  ): Record<string, unknown> {
     return {
       heading: '待办事项',
       // Ephemeral input draft: always empty in canonical snapshots, never
@@ -103,27 +150,9 @@ export class SurfaceHub {
       newTodo: '',
       todos,
       // Client-only UI state: templates bind to these paths and write back
-      // through `setValue` / `setChecked`; edits stay in memory and show up in
-      // the live debugger's data panel.
-      ui: {
-        pm: 'pnpm',
-        role: 'engineer',
-        notifications: true,
-        budget: 68,
-        demoName: '',
-        demoEmail: '',
-        demoPassword: '',
-        remember: true,
-        twoFactor: true,
-        publicProfile: false,
-        autoPublish: false,
-        tabDemo: 'overview',
-        codeTab: 'template',
-        base: 'zinc',
-        accent: 'violet',
-        radius: 0.625,
-        newsletter: '',
-      },
+      // through `setValue` / `setChecked`; chat edits can also persist
+      // canonical overrides in `surface_ui_state`.
+      ui: { ...UI_DEFAULTS, ...uiOverrides },
       demo: {
         spark: {
           users: [32, 38, 35, 46, 52, 49, 61, 68, 64, 78, 85, 92],
@@ -384,8 +413,97 @@ if (env.seq > this.lastSeq + 1) {
       revision: row.revision,
       seq: row.last_seq,
       components: JSON.parse(row.components_json) as A2uiWireMessage[],
-      data: this.buildData(this.listTodos()),
+      data: this.buildData(this.listTodos(), this.listUiState(row.surface_id)),
     };
+  }
+
+  private listUiState(surfaceId: string): Record<string, UiPrimitive> {
+    const rows = this.db
+      .prepare('SELECT path, value_json FROM surface_ui_state WHERE surface_id = ?')
+      .all(surfaceId) as Array<{ path: string; value_json: string }>;
+    const state: Record<string, UiPrimitive> = {};
+    for (const row of rows) {
+      const match = /^\/ui\/([A-Za-z][A-Za-z0-9]*)$/.exec(row.path);
+      if (!match) continue;
+      if (!(match[1] in UI_DEFAULTS)) continue;
+      try {
+        state[match[1]] = JSON.parse(row.value_json) as UiPrimitive;
+      } catch {
+        /* ignore corrupt override */
+      }
+    }
+    return state;
+  }
+
+  getSurfaceContext(surfaceId: string): SurfaceContext | undefined {
+    const row = this.surfaceById(surfaceId);
+    if (!row) return undefined;
+    return {
+      surfaceId: row.surface_id,
+      route: row.route,
+      revision: row.revision,
+      seq: row.last_seq,
+      components: JSON.parse(row.components_json) as WireComponent[],
+      data: this.buildData(this.listTodos(), this.listUiState(row.surface_id)),
+    };
+  }
+
+  // ---- chat history ----
+
+  getChatMessages(surfaceId: string): ChatMessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, role, content, meta_json, created_at
+           FROM chat_messages
+          WHERE surface_id = ?
+          ORDER BY created_at ASC, rowid ASC
+          LIMIT 200`,
+      )
+      .all(surfaceId) as Array<{
+      id: string;
+      role: 'user' | 'assistant';
+      content: string;
+      meta_json: string | null;
+      created_at: string;
+    }>;
+    return rows.map((row) => {
+      let meta: ChatMessageMeta | undefined;
+      if (row.meta_json) {
+        try {
+          meta = JSON.parse(row.meta_json) as ChatMessageMeta;
+        } catch {
+          meta = undefined;
+        }
+      }
+      return {
+        id: row.id,
+        role: row.role,
+        content: row.content,
+        createdAt: row.created_at,
+        ...(meta ? { meta } : {}),
+      };
+    });
+  }
+
+  appendChatMessage(
+    surfaceId: string,
+    role: 'user' | 'assistant',
+    content: string,
+    meta?: ChatMessageMeta,
+  ): ChatMessageRecord {
+    const id = `msg_${randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO chat_messages (id, surface_id, role, content, meta_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, surfaceId, role, content, meta ? JSON.stringify(meta) : null, createdAt);
+    return { id, role, content, createdAt, ...(meta ? { meta } : {}) };
+  }
+
+  clearChatMessages(surfaceId: string): void {
+    this.db.prepare('DELETE FROM chat_messages WHERE surface_id = ?').run(surfaceId);
   }
 
   getSnapshotByRoute(route: string): SurfaceSnapshot | undefined {
@@ -612,6 +730,468 @@ if (env.seq > this.lastSeq + 1) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(actionId, surfaceId, name, JSON.stringify(context), status, JSON.stringify(body), now, now);
+  }
+
+  // ---- chat / MCP edits ----
+
+  private resolveTodo(ref: { id?: string; title?: string }): Todo | undefined {
+    const todos = this.listTodos();
+    if (ref.id) return todos.find((todo) => todo.id === ref.id);
+    const raw = (ref.title ?? '').trim();
+    const title = raw.replace(/^[「『"'“`]+|[」』"'”`]+$/g, '').trim();
+    if (!title) return undefined;
+    const lower = title.toLowerCase();
+    return (
+      todos.find((todo) => todo.title === title) ??
+      todos.find((todo) => todo.title.includes(title)) ??
+      todos.find((todo) => todo.title.toLowerCase().includes(lower)) ??
+      todos.find((todo) => todo.id === title)
+    );
+  }
+
+  /**
+   * Applies a batch of validated chat / MCP edit operations transactionally,
+   * persists the template + UI overrides, appends one canonical event and
+   * broadcasts it to SSE subscribers after commit.
+   */
+  applyChatOperations(
+    surfaceId: string,
+    operations: ChatOperation[],
+    source = 'chat',
+  ): ChatApplyResult {
+    type TxOutcome = ChatApplyResult & { envelope?: ServerEnvelope };
+    const run = this.db.transaction((): TxOutcome => {
+      const row = this.surfaceById(surfaceId);
+      if (!row) {
+        return {
+          changed: false,
+          applied: [],
+          errors: ['页面不存在或已被删除'],
+          revision: 0,
+          seq: 0,
+          surfaceId,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const originalComponents = JSON.parse(row.components_json) as WireComponent[];
+      const originalMap = new Map(originalComponents.map((node) => [node.id, node]));
+      const components = originalComponents.map(
+        (node) => JSON.parse(JSON.stringify(node)) as WireComponent,
+      );
+      const byId = new Map(components.map((node) => [node.id, node]));
+      const changedNodes = new Map<string, WireComponent>();
+      const uiChanges = new Map<string, UiPrimitive>();
+      let todosChanged = false;
+      const applied: AppliedOperation[] = [];
+      const errors: string[] = [];
+
+      const replaceNode = (next: WireComponent) => {
+        const index = components.findIndex((node) => node.id === next.id);
+        if (index >= 0) components[index] = next;
+        else components.push(next);
+        byId.set(next.id, next);
+        changedNodes.set(next.id, next);
+      };
+
+      for (const op of operations) {
+        switch (op.type) {
+          case 'edit_text': {
+            const node = byId.get(op.nodeId);
+            if (!node) {
+              errors.push(`未找到组件节点「${op.nodeId}」`);
+              break;
+            }
+            const field =
+              typeof node.text === 'string'
+                ? 'text'
+                : typeof node.label === 'string'
+                  ? 'label'
+                  : null;
+            if (!field) {
+              errors.push(`节点「${op.nodeId}」没有可编辑的静态文本或标签`);
+              break;
+            }
+            const text = op.text.trim();
+            if (!text) {
+              errors.push(`节点「${op.nodeId}」的新文案不能为空`);
+              break;
+            }
+            if (text.length > 2000) {
+              errors.push(`节点「${op.nodeId}」的文案不能超过 2000 个字符`);
+              break;
+            }
+            const next: WireComponent = { ...node, [field]: text };
+            const problem = validateComponentNode(next);
+            if (problem) {
+              errors.push(problem);
+              break;
+            }
+            if (node[field] === text) {
+              applied.push({
+                type: 'edit_text',
+                nodeId: op.nodeId,
+                value: text,
+                summary: `节点「${op.nodeId}」的文案已是「${truncateText(text)}」`,
+              });
+              break;
+            }
+            replaceNode(next);
+            applied.push({
+              type: 'edit_text',
+              nodeId: op.nodeId,
+              value: text,
+              summary: `把「${op.nodeId}」的文案改为「${truncateText(text)}」`,
+            });
+            break;
+          }
+
+          case 'set_ui_state': {
+            const normalizedPath = op.path.startsWith('/') ? op.path : `/${op.path}`;
+            const match = /^\/ui\/([A-Za-z][A-Za-z0-9]*)$/.exec(normalizedPath);
+            if (!match) {
+              errors.push(`UI 状态路径必须形如 /ui/<key>，收到「${op.path}」`);
+              break;
+            }
+            const key = match[1];
+            if (!(key in UI_DEFAULTS)) {
+              errors.push(`未知的 UI 状态路径「${normalizedPath}」`);
+              break;
+            }
+            const value = op.value;
+            const defaultValue = UI_DEFAULTS[key];
+            let invalid: string | null = null;
+            if (key === 'accent') {
+              if (
+                typeof value !== 'string' ||
+                !(UI_ACCENT_VALUES as readonly string[]).includes(value)
+              ) {
+                invalid = `accent 必须是 ${UI_ACCENT_VALUES.join(' / ')} 之一`;
+              }
+            } else if (key === 'base') {
+              if (
+                typeof value !== 'string' ||
+                !(UI_BASE_VALUES as readonly string[]).includes(value)
+              ) {
+                invalid = `base 必须是 ${UI_BASE_VALUES.join(' / ')} 之一`;
+              }
+            } else if (key === 'radius') {
+              if (
+                typeof value !== 'number' ||
+                !Number.isFinite(value) ||
+                value < 0 ||
+                value > 1.5
+              ) {
+                invalid = 'radius 必须是 0 到 1.5 之间的数字（单位 rem）';
+              }
+            } else if (typeof defaultValue === 'boolean') {
+              if (typeof value !== 'boolean') invalid = `${normalizedPath} 必须是布尔值`;
+            } else if (typeof defaultValue === 'number') {
+              if (typeof value !== 'number' || !Number.isFinite(value)) {
+                invalid = `${normalizedPath} 必须是数字`;
+              }
+            } else if (typeof value !== 'string' || value.length > 500) {
+              invalid = `${normalizedPath} 必须是不超过 500 字符的字符串`;
+            }
+            if (invalid) {
+              errors.push(invalid);
+              break;
+            }
+            this.db
+              .prepare(
+                `INSERT INTO surface_ui_state (surface_id, path, value_json, updated_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(surface_id, path) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   updated_at = excluded.updated_at`,
+              )
+              .run(surfaceId, normalizedPath, JSON.stringify(value), now);
+            uiChanges.set(normalizedPath, value);
+            applied.push({
+              type: 'set_ui_state',
+              path: normalizedPath,
+              value,
+              summary: `把 ${normalizedPath} 设为 ${JSON.stringify(value)}`,
+            });
+            break;
+          }
+
+          case 'set_section_visible': {
+            const root = byId.get('root');
+            if (!root) {
+              errors.push('模板缺少 root 节点');
+              break;
+            }
+            const section = op.sectionId as SectionId;
+            if (!byId.has(section)) {
+              errors.push(`模板中不存在区块「${section}」`);
+              break;
+            }
+            const rootChildren = Array.isArray(root.children)
+              ? [...(root.children as unknown[])]
+              : [];
+            const present = rootChildren.includes(section);
+            if (op.visible === present) {
+              applied.push({
+                type: 'set_section_visible',
+                value: op.visible,
+                summary: `区块「${section}」${op.visible ? '已显示' : '已隐藏'}（无变化）`,
+              });
+              break;
+            }
+            if (op.visible) {
+              const canonicalIndex = SECTION_ORDER.indexOf(section);
+              const before = SECTION_ORDER.slice(0, canonicalIndex)
+                .reverse()
+                .find((id) => rootChildren.includes(id));
+              const after = SECTION_ORDER.slice(canonicalIndex + 1).find((id) =>
+                rootChildren.includes(id),
+              );
+              let insertAt = rootChildren.length;
+              if (before) insertAt = rootChildren.indexOf(before) + 1;
+              else if (after) insertAt = rootChildren.indexOf(after);
+              rootChildren.splice(insertAt, 0, section);
+            } else {
+              const filtered = rootChildren.filter((child) => child !== section);
+              rootChildren.length = 0;
+              rootChildren.push(...filtered);
+            }
+            const nextRoot: WireComponent = { ...root, children: rootChildren };
+            const problem = validateComponentNode(nextRoot);
+            if (problem) {
+              errors.push(problem);
+              break;
+            }
+            replaceNode(nextRoot);
+            applied.push({
+              type: 'set_section_visible',
+              value: op.visible,
+              summary: `${op.visible ? '显示' : '隐藏'}区块「${section}」`,
+            });
+            break;
+          }
+
+          case 'move_section': {
+            const root = byId.get('root');
+            if (!root) {
+              errors.push('模板缺少 root 节点');
+              break;
+            }
+            const rootChildren = Array.isArray(root.children)
+              ? [...(root.children as unknown[])]
+              : [];
+            if (!rootChildren.includes(op.sectionId)) {
+              errors.push(`区块「${op.sectionId}」当前未显示，无法移动`);
+              break;
+            }
+            if (op.before && op.after) {
+              errors.push('before 与 after 只能指定一个');
+              break;
+            }
+            const target = op.before ?? op.after;
+            if (!target) {
+              errors.push('移动区块需要提供 before 或 after');
+              break;
+            }
+            if (target === op.sectionId) {
+              errors.push('不能把区块移动到它自己旁边');
+              break;
+            }
+            if (!rootChildren.includes(target)) {
+              errors.push(`目标区块「${target}」当前未显示`);
+              break;
+            }
+            const without = rootChildren.filter((child) => child !== op.sectionId);
+            const targetIndex = without.indexOf(target);
+            without.splice(op.before ? targetIndex : targetIndex + 1, 0, op.sectionId);
+            if (without.every((child, index) => child === rootChildren[index])) {
+              applied.push({
+                type: 'move_section',
+                summary: `区块「${op.sectionId}」已经在「${target}」${op.before ? '之前' : '之后'}（无变化）`,
+              });
+              break;
+            }
+            const nextRoot: WireComponent = { ...root, children: without };
+            const problem = validateComponentNode(nextRoot);
+            if (problem) {
+              errors.push(problem);
+              break;
+            }
+            replaceNode(nextRoot);
+            applied.push({
+              type: 'move_section',
+              summary: `把区块「${op.sectionId}」移到「${target}」${op.before ? '之前' : '之后'}`,
+            });
+            break;
+          }
+
+          case 'reset_template': {
+            this.db
+              .prepare('DELETE FROM surface_ui_state WHERE surface_id = ?')
+              .run(surfaceId);
+            for (const [key, value] of Object.entries(UI_DEFAULTS)) {
+              uiChanges.set(`/ui/${key}`, value);
+            }
+            const fresh = buildTodoTemplate();
+            components.splice(
+              0,
+              components.length,
+              ...fresh.map((node) => JSON.parse(JSON.stringify(node)) as WireComponent),
+            );
+            byId.clear();
+            for (const node of components) byId.set(node.id, node);
+            changedNodes.clear();
+            for (const node of components) {
+              const old = originalMap.get(node.id);
+              if (!old || JSON.stringify(old) !== JSON.stringify(node)) {
+                changedNodes.set(node.id, node);
+              }
+            }
+            applied.push({
+              type: 'reset_template',
+              summary: '重置页面模板为默认版本（文案、区块顺序与 UI 状态）',
+            });
+            break;
+          }
+
+          case 'add_todo': {
+            const title = op.title.trim();
+            if (!title) {
+              errors.push('待办内容不能为空');
+              break;
+            }
+            const outcome = this.addTodo({ title }, now);
+            if (!outcome.ok) {
+              errors.push(outcome.message);
+              break;
+            }
+            todosChanged = true;
+            applied.push({
+              type: 'add_todo',
+              summary: `添加待办「${truncateText(title)}」`,
+            });
+            break;
+          }
+
+          case 'set_todo_done': {
+            if (!op.id && !op.title) {
+              errors.push('需要提供待办 id 或 title');
+              break;
+            }
+            const target = this.resolveTodo(op);
+            if (!target) {
+              errors.push(`未找到待办「${formatTodoRef(op)}」`);
+              break;
+            }
+            const outcome = this.setTodoDone({ id: target.id, done: op.done }, now);
+            if (!outcome.ok) {
+              errors.push(outcome.message);
+              break;
+            }
+            todosChanged = true;
+            applied.push({
+              type: 'set_todo_done',
+              value: op.done,
+              summary: `${op.done ? '完成' : '恢复'}待办「${truncateText(target.title)}」`,
+            });
+            break;
+          }
+
+          case 'delete_todo': {
+            if (!op.id && !op.title) {
+              errors.push('需要提供待办 id 或 title');
+              break;
+            }
+            const target = this.resolveTodo(op);
+            if (!target) {
+              errors.push(`未找到待办「${formatTodoRef(op)}」`);
+              break;
+            }
+            const outcome = this.deleteTodo({ id: target.id }, now);
+            if (!outcome.ok) {
+              errors.push(outcome.message);
+              break;
+            }
+            todosChanged = true;
+            applied.push({
+              type: 'delete_todo',
+              summary: `删除待办「${truncateText(target.title)}」`,
+            });
+            break;
+          }
+        }
+      }
+
+      const componentsChanged = changedNodes.size > 0;
+      if (!componentsChanged && uiChanges.size === 0 && !todosChanged) {
+        return {
+          changed: false,
+          applied,
+          errors,
+          revision: row.revision,
+          seq: row.last_seq,
+          surfaceId,
+        };
+      }
+
+      const messages: A2uiWireMessage[] = [];
+      if (componentsChanged) {
+        messages.push({
+          version: '1.0',
+          updateComponents: { surfaceId, components: [...changedNodes.values()] },
+        });
+      }
+      for (const [path, value] of uiChanges) {
+        messages.push({
+          version: '1.0',
+          updateDataModel: { surfaceId, path, value },
+        });
+      }
+      if (todosChanged) {
+        messages.push({
+          version: '1.0',
+          updateDataModel: { surfaceId, path: '/todos', value: this.listTodos() },
+        });
+      }
+
+      const revision = row.revision + 1;
+      const seq = row.last_seq + 1;
+      const envelope: ServerEnvelope = { seq, revision, causedBy: source, messages };
+      this.db
+        .prepare(
+          `UPDATE surfaces
+              SET revision = ?, last_seq = ?, components_json = ?, updated_at = ?
+            WHERE surface_id = ?`,
+        )
+        .run(revision, seq, JSON.stringify(components), now, surfaceId);
+      this.db
+        .prepare(
+          `INSERT INTO events (surface_id, seq, revision, caused_by, envelope_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(surfaceId, seq, revision, source, JSON.stringify(envelope), now);
+      this.db
+        .prepare('DELETE FROM events WHERE surface_id = ? AND seq <= ?')
+        .run(surfaceId, seq - EVENT_RETENTION);
+
+      return {
+        changed: true,
+        applied,
+        errors,
+        revision,
+        seq,
+        surfaceId,
+        envelope,
+      };
+    });
+
+    const outcome = run();
+    if (outcome.envelope) {
+      // Fan out only after the transaction commits.
+      this.broadcast(surfaceId, outcome.envelope);
+    }
+    const { envelope: _envelope, ...result } = outcome;
+    return result;
   }
 
   // ---- domain handlers (synchronous, executed inside the action transaction) ----

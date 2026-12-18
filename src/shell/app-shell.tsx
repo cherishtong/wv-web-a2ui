@@ -11,6 +11,7 @@ import {
   Command,
   Github,
   Menu,
+  MessageSquare,
   Palette,
   RefreshCw,
   Search,
@@ -21,6 +22,7 @@ import {
 import { cn } from '@/lib/utils';
 import { ensureRuntimeStarted, runtime } from '@/a2ui/client';
 import type { ConnectionStatus } from '@/a2ui/runtime';
+import { ChatPanel } from '@/chat/chat-panel';
 import { A2uiDebugger } from '@/debug/a2ui-debugger';
 import { Button, buttonVariants } from '@/ui/button';
 import { Skeleton } from '@/ui/skeleton';
@@ -172,6 +174,10 @@ export function AppShell() {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('debug') === '1';
   });
+  const [chatOpen, setChatOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('chat') === '1';
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -183,7 +189,20 @@ export function AppShell() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'd') {
         event.preventDefault();
-        setDebuggerOpen((open) => !open);
+        setDebuggerOpen((open) => {
+          const next = !open;
+          if (next) setChatOpen(false);
+          return next;
+        });
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'c') {
+        event.preventDefault();
+        setChatOpen((open) => {
+          const next = !open;
+          if (next) setDebuggerOpen(false);
+          return next;
+        });
         return;
       }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
@@ -196,7 +215,13 @@ export function AppShell() {
   }, []);
 
   const openDebuggerFromPalette = useCallback(() => {
+    setChatOpen(false);
     setDebuggerOpen(true);
+  }, []);
+
+  const openChatFromPalette = useCallback(() => {
+    setDebuggerOpen(false);
+    setChatOpen(true);
   }, []);
 
   const surfaces = useSyncExternalStore(runtime.subscribe, runtime.getSurfaces, runtime.getSurfaces);
@@ -312,10 +337,39 @@ export function AppShell() {
 
             <button
               type="button"
+              title="对话编辑页面 (Alt+C)"
+              aria-label="对话编辑页面"
+              aria-pressed={chatOpen}
+              onClick={() =>
+                setChatOpen((open) => {
+                  const next = !open;
+                  if (next) setDebuggerOpen(false);
+                  return next;
+                })
+              }
+              className={cn(
+                'inline-flex h-9 items-center gap-1.5 rounded-lg border bg-background/60 px-2.5 text-xs font-medium shadow-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50',
+                chatOpen
+                  ? 'border-primary/40 bg-accent text-accent-foreground'
+                  : 'text-muted-foreground',
+              )}
+            >
+              <MessageSquare aria-hidden="true" className="size-3.5" />
+              <span className="hidden lg:inline">对话</span>
+            </button>
+
+            <button
+              type="button"
               title="A2UI 调试器 (Alt+D)"
               aria-label="A2UI 调试器"
               aria-pressed={debuggerOpen}
-              onClick={() => setDebuggerOpen((open) => !open)}
+              onClick={() =>
+                setDebuggerOpen((open) => {
+                  const next = !open;
+                  if (next) setChatOpen(false);
+                  return next;
+                })
+              }
               className={cn(
                 'inline-flex h-9 items-center gap-1.5 rounded-lg border bg-background/60 px-2.5 text-xs font-medium shadow-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50',
                 debuggerOpen
@@ -353,6 +407,7 @@ export function AppShell() {
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         onOpenDebugger={openDebuggerFromPalette}
+        onOpenChat={openChatFromPalette}
       />
 
       <DialogPrimitive.Root open={mobileOpen} onOpenChange={setMobileOpen}>
@@ -414,6 +469,19 @@ export function AppShell() {
                 type="button"
                 onClick={() => {
                   setMobileOpen(false);
+                  setDebuggerOpen(false);
+                  setChatOpen(true);
+                }}
+                className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <MessageSquare aria-hidden="true" className="size-4 text-muted-foreground" />
+                对话编辑页面
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  setChatOpen(false);
                   setDebuggerOpen(true);
                 }}
                 className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -439,6 +507,14 @@ export function AppShell() {
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
+      <ChatPanel
+        open={chatOpen}
+        onOpenChange={(next) => {
+          setChatOpen(next);
+          if (next) setDebuggerOpen(false);
+        }}
+        surfaceId={surface?.id ?? runtime.surfaceId}
+      />
       <A2uiDebugger open={debuggerOpen} onOpenChange={setDebuggerOpen} />
     </div>
   );

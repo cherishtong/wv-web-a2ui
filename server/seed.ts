@@ -8,7 +8,10 @@ import { CATALOG_ID } from '../shared/catalog';
  *  - upserts the surface template (keeps revision/last_seq and existing data),
  *  - inserts starter todos only on a brand-new database.
  */
-export function seedDatabase(db: Db = getDatabase(), options: { resetTodos?: boolean } = {}): void {
+export function seedDatabase(
+  db: Db = getDatabase(),
+  options: { resetTodos?: boolean; preserveTemplate?: boolean } = {},
+): void {
   const now = new Date().toISOString();
   const components = JSON.stringify(buildTodoTemplate());
 
@@ -17,11 +20,21 @@ export function seedDatabase(db: Db = getDatabase(), options: { resetTodos?: boo
     .get(TODO_SURFACE_ID) as { surface_id: string } | undefined;
 
   if (existing) {
-    db.prepare(
-      `UPDATE surfaces
-          SET route = ?, catalog_id = ?, components_json = ?, updated_at = ?
-        WHERE surface_id = ?`,
-    ).run(TODO_ROUTE, CATALOG_ID, components, now, TODO_SURFACE_ID);
+    if (options.preserveTemplate) {
+      // Keep chat-edited templates across server restarts; only ensure the
+      // route/catalog metadata is current.
+      db.prepare(
+        `UPDATE surfaces
+            SET route = ?, catalog_id = ?, updated_at = ?
+          WHERE surface_id = ?`,
+      ).run(TODO_ROUTE, CATALOG_ID, now, TODO_SURFACE_ID);
+    } else {
+      db.prepare(
+        `UPDATE surfaces
+            SET route = ?, catalog_id = ?, components_json = ?, updated_at = ?
+          WHERE surface_id = ?`,
+      ).run(TODO_ROUTE, CATALOG_ID, components, now, TODO_SURFACE_ID);
+    }
   } else {
     db.prepare(
       `INSERT INTO surfaces (surface_id, route, catalog_id, revision, last_seq, components_json, updated_at)

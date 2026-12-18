@@ -75,5 +75,25 @@ export function migrate(db: Db): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_events_surface_seq ON events (surface_id, seq);
+
+    CREATE TABLE IF NOT EXISTS surface_ui_state (
+      surface_id TEXT NOT NULL,
+      path       TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (surface_id, path)
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id         TEXT PRIMARY KEY,
+      surface_id TEXT NOT NULL,
+      role       TEXT NOT NULL,
+      content    TEXT NOT NULL,
+      meta_json  TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_surface_created
+      ON chat_messages (surface_id, created_at);
   `);
 }

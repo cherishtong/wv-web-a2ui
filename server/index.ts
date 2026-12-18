@@ -4,13 +4,16 @@ import { Hono } from 'hono';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ActionRequest, ServerEnvelope } from '../shared/protocol';
+import { ChatService } from './chat/service';
 import { getDatabase } from './db';
+import { buildMcpCatalog, handleMcpRpc } from './mcp/registry';
 import { seedDatabase } from './seed';
 import { SurfaceHub } from './runtime/hub';
 
 const db = getDatabase();
-seedDatabase(db);
+seedDatabase(db, { preserveTemplate: true });
 const hub = new SurfaceHub(db);
+const chat = new ChatService(hub);
 
 const app = new Hono();
 
@@ -47,6 +50,77 @@ app.post('/api/actions', async (c) => {
   }
   const { httpStatus, body } = hub.applyAction(payload);
   return c.json(body, httpStatus as 200);
+});
+
+// ---- chat editing (LLM or deterministic local planner) ----
+
+app.get('/api/chat', (c) => {
+  const surfaceId = c.req.query('surface') ?? 'todo_list';
+  const history = chat.getHistory(surfaceId);
+  if (!history) {
+    return c.json(
+      { ok: false, error: { code: 'NOT_FOUND', message: '页面不存在或已被删除' } },
+      404,
+    );
+  }
+  return c.json(history);
+});
+
+app.post('/api/chat', async (c) => {
+  let payload: any;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return c.json(
+      { ok: false, error: { code: 'BAD_JSON', message: '请求格式不正确' } },
+      400,
+    );
+  }
+  const surfaceId = typeof payload?.surfaceId === 'string' && payload.surfaceId
+    ? payload.surfaceId
+    : 'todo_list';
+  const { status, body } = await chat.sendMessage(surfaceId, payload?.message);
+  return c.json(body, status as 200);
+});
+
+app.delete('/api/chat', (c) => {
+  const surfaceId = c.req.query('surface') ?? 'todo_list';
+  if (!chat.clearHistory(surfaceId)) {
+    return c.json(
+      { ok: false, error: { code: 'NOT_FOUND', message: '页面不存在或已被删除' } },
+      404,
+    );
+  }
+  return c.json({ ok: true, surfaceId });
+});
+
+// ---- MCP capability catalog + minimal JSON-RPC 2.0 endpoint ----
+
+app.get('/api/mcp', (c) => {
+  const surfaceId = c.req.query('surface') ?? 'todo_list';
+  const catalog = buildMcpCatalog(hub, surfaceId);
+  if (!catalog) {
+    return c.json(
+      { ok: false, error: { code: 'NOT_FOUND', message: '页面不存在或已被删除' } },
+      404,
+    );
+  }
+  return c.json(catalog);
+});
+
+app.post('/api/mcp', async (c) => {
+  let payload: unknown;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return c.json(
+      { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } },
+      400,
+    );
+  }
+  const { status, body } = handleMcpRpc(hub, payload, c.req.query('surface'));
+  if (body === null) return new Response(null, { status });
+  return c.json(body, status as 200);
 });
 
 /** Server-Sent Events: canonical envelopes with per-surface monotonic `seq`. */

@@ -27,6 +27,8 @@ const server: ChildProcess = spawn(tsxBin, ['server/index.ts'], {
     ...process.env,
     PORT: String(PORT),
     A2UI_DB_PATH: dbFile,
+    A2UI_LLM_API_KEY: '',
+    OPENAI_API_KEY: '',
     PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -232,6 +234,7 @@ async function main(): Promise<void> {
   const { ThemeProvider } = await import('@/shell/theme-provider');
   const { SurfaceRuntime } = await import('@/a2ui/runtime');
   const { A2uiDebugger } = await import('@/debug/a2ui-debugger');
+  const { ChatPanel } = await import('@/chat/chat-panel');
 
   const runtime = new SurfaceRuntime();
 
@@ -239,7 +242,9 @@ async function main(): Promise<void> {
     const surfaces = React.useSyncExternalStore(runtime.subscribe, runtime.getSurfaces);
     const status = React.useSyncExternalStore(runtime.subscribeStatus, runtime.getStatus);
     const [debugOpen, setDebugOpen] = React.useState(false);
+    const [chatOpen, setChatOpen] = React.useState(false);
     g.__setDebugOpen = setDebugOpen;
+    g.__setChatOpen = setChatOpen;
     const surface = surfaces.find((s: any) => s.id === runtime.surfaceId) ?? surfaces[0];
     return React.createElement(
       ThemeProvider,
@@ -254,6 +259,11 @@ async function main(): Promise<void> {
         open: debugOpen,
         onOpenChange: setDebugOpen,
         runtime,
+      }),
+      React.createElement(ChatPanel as any, {
+        open: chatOpen,
+        onOpenChange: setChatOpen,
+        surfaceId: runtime.surfaceId,
       }),
     );
   }
@@ -818,13 +828,729 @@ async function main(): Promise<void> {
     'ThemePreview base surface updated',
   );
 
+  // ============================================================
+  // Chat editing panel + MCP capability catalog
+  // ============================================================
+  const originalSnap = (await (await realFetch(`${API}/api/pages/todos`)).json()) as any;
+  const fetchSnapshot = async () =>
+    (await (await realFetch(`${API}/api/pages/todos`)).json()) as any;
+  const rootOf = (snap: any) =>
+    snap.components.find((component: any) => component.id === 'root') as { children: string[] };
+  const previewNow = () =>
+    container.querySelector(
+      '[data-a2ui-id="theme_preview"] [data-slot="theme-preview"]',
+    ) as HTMLElement | null;
+
+  // GET /api/mcp returns the full capability + data catalog for the surface.
+  const mcpRes = await realFetch(`${API}/api/mcp?surface=todo_list`);
+  assert.equal(mcpRes.status, 200);
+  const mcp = (await mcpRes.json()) as any;
+  assert.equal(mcp.ok, true);
+  assert.equal(mcp.server.name, 'a2ui-surface-hub');
+  assert.equal(mcp.server.protocolVersion, '2024-11-05');
+  assert.equal(mcp.server.rpcEndpoint, '/api/mcp');
+  assert.equal(mcp.surface.surfaceId, 'todo_list');
+  assert.equal(mcp.surface.route, '/todos');
+  assert.equal(mcp.planner.mode, 'local');
+  assert.equal(mcp.planner.configured, false);
+  assert.deepEqual(
+    mcp.dataSources.map((source: any) => source.id),
+    ['todos', 'ui_state', 'template_layout', 'template_texts', 'demo_charts', 'demo_content'],
+  );
+  assert.deepEqual(
+    mcp.tools.map((tool: any) => tool.name),
+    [
+      'edit_text',
+      'set_ui_state',
+      'set_section_visible',
+      'move_section',
+      'add_todo',
+      'set_todo_done',
+      'delete_todo',
+      'reset_template',
+    ],
+  );
+  for (const tool of mcp.tools) {
+    assert.equal(tool.inputSchema.type, 'object');
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.ok(typeof tool.samplePrompt === 'string' && tool.samplePrompt.length > 0);
+  }
+  const todosResource = mcp.dataSources
+    .flatMap((source: any) => source.resources)
+    .find((resource: any) => resource.path === '/todos');
+  assert.equal(todosResource.uri, 'a2ui://surfaces/todo_list/todos');
+  assert.equal(todosResource.editable, true);
+  assert.deepEqual(todosResource.editableVia, ['add_todo', 'set_todo_done', 'delete_todo']);
+  assert.equal(todosResource.value.length, 3);
+  const uiSource = mcp.dataSources.find((source: any) => source.id === 'ui_state');
+  assert.equal(uiSource.resources.length, 17);
+  const accentResource = uiSource.resources.find((resource: any) => resource.path === '/ui/accent');
+  assert.equal(accentResource.value, 'violet');
+  assert.match(accentResource.schemaNote, /zinc \| violet \| blue \| emerald \| rose \| orange/);
+  const editableResource = mcp.dataSources
+    .flatMap((source: any) => source.resources)
+    .find((resource: any) => resource.path === '/@template/editable-texts');
+  assert.ok(editableResource.value.length > 200, 'all static text nodes exposed');
+  assert.ok(
+    editableResource.value.some(
+      (item: any) => item.nodeId === 'hero_title' && item.text.includes('把设计系统'),
+    ),
+  );
+  assert.ok(mcp.editableTexts.some((item: any) => item.nodeId === 'hero_lead' && item.field === 'text'));
+  assert.equal((await realFetch(`${API}/api/mcp?surface=missing`)).status, 404);
+
+  // Open the chat drawer from the harness.
+  await React.act(async () => {
+    g.__setChatOpen(true);
+  });
+  const chatEl = () => document.querySelector('[data-slot="a2ui-chat-panel"]') as HTMLElement | null;
+  const chatTextarea = () =>
+    document.querySelector('textarea[aria-label="输入页面修改指令"]') as HTMLTextAreaElement | null;
+  const nativeTextareaSetter = Object.getOwnPropertyDescriptor(
+    dom.window.HTMLTextAreaElement.prototype,
+    'value',
+  )!.set!;
+  await waitFor('chat panel opens', () => (chatEl()?.textContent ?? '').includes('对话编辑页面'));
+  await waitFor('chat history + planner loaded', () =>
+    (chatEl()?.textContent ?? '').includes('用自然语言实时修改当前页面'),
+  );
+  assert.match(chatEl()!.textContent ?? '', /todo_list · 本地规划器/);
+  assert.ok(chatTextarea(), 'chat textarea rendered');
+  assert.equal(
+    (document.querySelector('#a2ui-chat-tab-chat') as HTMLElement).getAttribute('aria-selected'),
+    'true',
+  );
+
+  const setChatDraft = async (value: string) => {
+    const textarea = chatTextarea();
+    assert.ok(textarea, 'chat textarea should exist');
+    await React.act(async () => {
+      nativeTextareaSetter.call(textarea, value);
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    assert.equal(chatTextarea()!.value, value);
+  };
+  const assistantMessages = () =>
+    Array.from(chatEl()?.querySelectorAll('[data-role="assistant"]') ?? []) as HTMLElement[];
+  const sendChat = async (message: string, via: 'enter' | 'click' = 'click') => {
+    const beforeAssistants = assistantMessages().length;
+    const beforeUsers = chatEl()?.querySelectorAll('[data-role="user"]').length ?? 0;
+    await setChatDraft(message);
+    await React.act(async () => {
+      if (via === 'enter') {
+        chatTextarea()!.dispatchEvent(
+          new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        );
+      } else {
+        (document.querySelector('button[aria-label="发送修改指令"]') as HTMLButtonElement).click();
+      }
+    });
+    await waitFor(`assistant reply for ${message}`, () => {
+      const el = chatEl();
+      return (
+        (el?.querySelectorAll('[data-role="assistant"]').length ?? 0) === beforeAssistants + 1 &&
+        (el?.querySelectorAll('[data-role="user"]').length ?? 0) === beforeUsers + 1
+      );
+    });
+  };
+
+  // Shift+Enter must not submit.
+  await setChatDraft('未发送的草稿');
+  await React.act(async () => {
+    chatTextarea()!.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await sleep(30);
+  });
+  assert.equal(chatEl()!.querySelectorAll('[data-role="user"]').length, 0, 'Shift+Enter does not send');
+  assert.equal(chatTextarea()!.value, '未发送的草稿');
+  await setChatDraft('');
+
+  // ---- 1. edit copy via Enter: SSE updateComponents rerenders live ----
+  await sendChat('把 hero_title 的文案改成「把想法装进数据库。」', 'enter');
+  await waitFor(
+    'hero title rerendered from chat edit',
+    () => container.querySelector('[data-a2ui-id="hero_title"]')?.textContent === '把想法装进数据库。',
+  );
+  const firstAssistant = assistantMessages()[0];
+  assert.match(
+    firstAssistant.textContent ?? '',
+    /已把「hero_title」的文案改为「把想法装进数据库。」/,
+  );
+  assert.equal(
+    firstAssistant.querySelectorAll('ul[aria-label="已应用的修改"] li').length,
+    1,
+    'applied operation chip shown',
+  );
+  assert.equal(
+    chatEl()!.querySelector('[data-role="user"]')?.textContent?.includes(
+      '把 hero_title 的文案改成「把想法装进数据库。」',
+    ),
+    true,
+  );
+  const snapAfterText = await fetchSnapshot();
+  assert.equal(
+    snapAfterText.components.find((component: any) => component.id === 'hero_title').text,
+    '把想法装进数据库。',
+  );
+  assert.ok(snapAfterText.revision > originalSnap.revision, 'server revision bumped');
+  await waitFor('runtime converged after text edit', () => runtime.lastSeq === snapAfterText.seq && runtime.revision === snapAfterText.revision);
+
+  // ---- 2. theme token via chat: updateDataModel /ui/accent rerenders bindings ----
+  await sendChat('把强调色换成 blue');
+  await waitFor('accent blue applied via SSR/SSE', () => dataValue('/ui/accent') === 'blue');
+  assert.equal(
+    container.querySelector('[data-a2ui-id="themes_accent_value"]')?.textContent,
+    'blue',
+  );
+  const blueSwatch = Array.from(
+    container.querySelectorAll('[data-a2ui-id="themes_accent_swatches"] button'),
+  ).find((button) => button.textContent?.includes('Blue'));
+  assert.ok(blueSwatch, 'Blue swatch exists');
+  assert.equal(blueSwatch.getAttribute('aria-pressed'), 'true');
+  assert.equal(
+    previewNow()?.style.getPropertyValue('--tp-primary'),
+    'oklch(0.546 0.245 262.881)',
+    'ThemePreview accent token follows chat edit',
+  );
+  const snapAfterAccent = await fetchSnapshot();
+  assert.equal(snapAfterAccent.data.ui.accent, 'blue');
+
+  // ---- 3. direct /ui path + radius ----
+  await sendChat('把 /ui/radius 设为 0.5');
+  await waitFor('radius updated via chat', () => dataValue('/ui/radius') === 0.5);
+  assert.equal(previewNow()?.style.getPropertyValue('--tp-radius'), '0.5rem');
+  assert.equal(
+    container
+      .querySelector('[data-a2ui-id="themes_radius_slider"] [role="slider"]')
+      ?.getAttribute('aria-valuenow'),
+    '0.5',
+  );
+  assert.equal((await fetchSnapshot()).data.ui.radius, 0.5);
+
+  // ---- 4. invalid operation is reported, previous state stays intact ----
+  await sendChat('把 /ui/accent 设为 magenta');
+  const invalidReply = assistantMessages().at(-1)!;
+  assert.match(invalidReply.textContent ?? '', /未执行/);
+  assert.match(invalidReply.textContent ?? '', /accent 必须是/);
+  assert.ok(invalidReply.querySelector('[role="alert"]'), 'validation error listed in bubble');
+  assert.equal(dataValue('/ui/accent'), 'blue');
+  assert.equal((await fetchSnapshot()).data.ui.accent, 'blue');
+
+  // ---- 5. section hide/show/move edits root.children ----
+  await sendChat('隐藏图表区块');
+  await waitFor(
+    'charts section hidden from render tree',
+    () => container.querySelector('[data-a2ui-id="charts_section"]') === null,
+  );
+  const hiddenSnap = await fetchSnapshot();
+  assert.ok(!rootOf(hiddenSnap).children.includes('charts_section'));
+  assert.ok(hiddenSnap.components.some((component: any) => component.id === 'charts_section'));
+  assert.ok(
+    hiddenSnap.components.some((component: any) => component.id === 'charts_bar_chart'),
+    'hidden section nodes remain in SQLite template',
+  );
+  await sendChat('显示图表区块');
+  await waitFor(
+    'charts section shown again',
+    () => container.querySelector('[data-a2ui-id="charts_section"]') !== null,
+  );
+  const shownOrder = rootOf(await fetchSnapshot()).children;
+  assert.ok(
+    shownOrder.indexOf('charts_section') < shownOrder.indexOf('themes_section'),
+    'canonical order preserved on re-show',
+  );
+  await sendChat('把主题工坊移到图表前面');
+  await waitFor('themes moved before charts in DOM', () => {
+    const themesEl = container.querySelector('[data-a2ui-id="themes_section"]');
+    const chartsEl = container.querySelector('[data-a2ui-id="charts_section"]');
+    return Boolean(
+      themesEl &&
+        chartsEl &&
+        themesEl.compareDocumentPosition(chartsEl) &
+          dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+  const movedOrder = rootOf(await fetchSnapshot()).children;
+  assert.equal(movedOrder.indexOf('themes_section'), movedOrder.indexOf('charts_section') - 1);
+
+  // ---- 6. todo operations from chat apply to SQLite + SSE /todos ----
+  await sendChat('添加待办：验证对话编辑');
+  await waitFor(
+    'todo added through chat',
+    () => rows().length === 4 && (rowFor('验证对话编辑')?.textContent ?? '').includes('验证对话编辑'),
+  );
+  assert.ok((await serverTodos()).some((todo) => todo.title === '验证对话编辑'));
+  await sendChat('完成待办：验证对话编辑');
+  await waitFor('todo completed through chat', () => {
+    const checkbox = rowFor('验证对话编辑')?.querySelector('[role="checkbox"]') as HTMLElement | null;
+    return checkbox?.getAttribute('data-state') === 'checked';
+  });
+  assert.equal(
+    (await serverTodos()).find((todo) => todo.title === '验证对话编辑')?.done,
+    true,
+  );
+  await sendChat('删除待办：验证对话编辑');
+  await waitFor('todo deleted through chat', () => rows().length === 3 && !rowFor('验证对话编辑'));
+  assert.ok(!(await serverTodos()).some((todo) => todo.title === '验证对话编辑'));
+
+  // ---- 7. API validation + batch todo ops (clear completed) ----
+  const postChat = (body: unknown) =>
+    realFetch(`${API}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  const blankMessage = await postChat({ surfaceId: 'todo_list', message: '   ' });
+  assert.equal(blankMessage.status, 400);
+  const blankBody = (await blankMessage.json()) as any;
+  assert.equal(blankBody.ok, false);
+  assert.equal(blankBody.error.code, 'VALIDATION');
+  const missingSurface = await postChat({ surfaceId: 'does_not_exist', message: '添加待办：x' });
+  assert.equal(missingSurface.status, 404);
+  assert.equal(((await missingSurface.json()) as any).error.code, 'NOT_FOUND');
+  assert.equal((await realFetch(`${API}/api/chat?surface=does_not_exist`)).status, 404);
+
+  const addDone = (await (
+    await postChat({ surfaceId: 'todo_list', message: '添加待办：已完成测试项' })
+  ).json()) as any;
+  assert.equal(addDone.ok, true);
+  assert.equal(addDone.applied[0].type, 'add_todo');
+  await waitFor('API-added todo synced', () => rows().length === 4 && !!rowFor('已完成测试项'));
+  const markDone = (await (
+    await postChat({ surfaceId: 'todo_list', message: '完成待办：已完成测试项' })
+  ).json()) as any;
+  assert.equal(markDone.applied[0].type, 'set_todo_done');
+  await sleep(30);
+  const addStay = (await (
+    await postChat({ surfaceId: 'todo_list', message: '添加待办：保持未完成项' })
+  ).json()) as any;
+  assert.equal(addStay.ok, true);
+  await waitFor('two API todos synced', () => rows().length === 5);
+  const clearDone = (await (
+    await postChat({ surfaceId: 'todo_list', message: '清空已完成' })
+  ).json()) as any;
+  assert.equal(clearDone.ok, true);
+  assert.equal(clearDone.applied.length, 2);
+  assert.ok(clearDone.applied.every((item: any) => item.type === 'delete_todo'));
+  assert.equal(
+    (await serverTodos()).some((todo) => todo.title === '已完成测试项'),
+    false,
+  );
+  assert.equal(
+    (await serverTodos()).some((todo) => todo.title === '阅读 A2UI v1.0 协议与消息格式'),
+    false,
+  );
+  assert.equal(
+    (await serverTodos()).some((todo) => todo.title === '保持未完成项'),
+    true,
+  );
+  await waitFor(
+    'clear completed synced',
+    () =>
+      rows().length === 3 &&
+      !rowFor('已完成测试项') &&
+      !rowFor('阅读 A2UI v1.0 协议与消息格式') &&
+      !!rowFor('保持未完成项'),
+  );
+  const cleanup = (await (
+    await postChat({ surfaceId: 'todo_list', message: '删除待办：保持未完成项' })
+  ).json()) as any;
+  assert.equal(cleanup.ok, true);
+  await waitFor('cleanup todo synced', () => rows().length === 2);
+
+  // ---- 8. MCP JSON-RPC 2.0 endpoint ----
+  const rpc = (payload: unknown) =>
+    realFetch(`${API}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  const initBody = (await (
+    await rpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } },
+    })
+  ).json()) as any;
+  assert.equal(initBody.jsonrpc, '2.0');
+  assert.equal(initBody.id, 1);
+  assert.equal(initBody.result.protocolVersion, '2024-11-05');
+  assert.equal(initBody.result.serverInfo.name, 'a2ui-surface-hub');
+  assert.ok(initBody.result.capabilities.tools);
+  assert.ok(initBody.result.capabilities.resources);
+
+  const notification = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notification.status, 202);
+  assert.equal(await notification.text(), '');
+
+  const toolsBody = (await (await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()) as any;
+  assert.deepEqual(
+    toolsBody.result.tools.map((tool: any) => tool.name),
+    mcp.tools.map((tool: any) => tool.name),
+  );
+  assert.deepEqual(toolsBody.result.tools[0].inputSchema.required, ['nodeId', 'text']);
+  assert.equal(toolsBody.result.tools[0].inputSchema.additionalProperties, false);
+
+  const resListBody = (await (
+    await rpc({ jsonrpc: '2.0', id: 3, method: 'resources/list' })
+  ).json()) as any;
+  const uris = resListBody.result.resources.map((resource: any) => resource.uri);
+  assert.ok(uris.includes('a2ui://surfaces/todo_list/todos'), 'resources/list has /todos');
+  assert.ok(uris.includes('a2ui://surfaces/todo_list/ui/accent'), 'resources/list has /ui/accent');
+  assert.ok(
+    uris.includes('a2ui://surfaces/todo_list/template/editable-texts'),
+    'resources/list has editable-texts',
+  );
+  assert.ok(
+    uris.includes('a2ui://surfaces/todo_list/demo/charts/traffic'),
+    'resources/list has charts traffic',
+  );
+  assert.equal(uris.length, 38);
+
+  const readRadius = (await (
+    await rpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'resources/read',
+      params: { uri: 'a2ui://surfaces/todo_list/ui/radius' },
+    })
+  ).json()) as any;
+  assert.equal(JSON.parse(readRadius.result.contents[0].text), 0.5);
+  const readTexts = (await (
+    await rpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'resources/read',
+      params: { uri: 'a2ui://surfaces/todo_list/template/editable-texts' },
+    })
+  ).json()) as any;
+  const editableTextsValue = JSON.parse(readTexts.result.contents[0].text) as any[];
+  assert.ok(
+    editableTextsValue.some(
+      (item) => item.nodeId === 'hero_title' && item.text === '把想法装进数据库。',
+    ),
+  );
+  assert.equal(
+    ((await (
+      await rpc({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'resources/read',
+        params: { uri: 'a2ui://surfaces/todo_list/nope' },
+      })
+    ).json()) as any).error.code,
+    -32602,
+  );
+  assert.equal(
+    ((await (await rpc({ jsonrpc: '2.0', id: 7, method: 'foo/bar' })).json()) as any).error.code,
+    -32601,
+  );
+  assert.equal(
+    ((await (
+      await rpc({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'edit_text', arguments: { nodeId: 'cta_title' } },
+      })
+    ).json()) as any).error.code,
+    -32602,
+  );
+  assert.equal(
+    ((await (
+      await rpc({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { surfaceId: 'todo_list', name: 'delete_page', arguments: {} },
+      })
+    ).json()) as any).error.code,
+    -32602,
+  );
+
+  const mcpEdit = (await (
+    await rpc({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        surfaceId: 'todo_list',
+        name: 'edit_text',
+        arguments: { nodeId: 'cta_title', text: '现在就开始构建' },
+      },
+    })
+  ).json()) as any;
+  assert.equal(mcpEdit.result.isError, false);
+  assert.equal(mcpEdit.result.structuredContent.surfaceId, 'todo_list');
+  assert.equal(mcpEdit.result.structuredContent.changed, true);
+  assert.equal(mcpEdit.result.structuredContent.applied[0].type, 'edit_text');
+  assert.match(mcpEdit.result.content[0].text, /cta_title/);
+  await waitFor(
+    'MCP tools/call edit rerendered via SSE',
+    () => (container.querySelector('[data-a2ui-id="cta_title"]')?.textContent ?? '') === '现在就开始构建',
+  );
+
+  // ---- 9. MCP capability panel tab: catalog, search, sample prompts ----
+  const clickChatTab = async (tabId: string) => {
+    await React.act(async () => {
+      (document.querySelector(`#${tabId}`) as HTMLButtonElement).click();
+      await sleep(0);
+    });
+  };
+  await clickChatTab('a2ui-chat-tab-mcp');
+  const mcpPanel = () => document.querySelector('#a2ui-chat-panel-mcp') as HTMLElement | null;
+  await waitFor(
+    'MCP tab renders catalog',
+    () => (mcpPanel()?.textContent ?? '').includes('MCP 工具能力（8）'),
+  );
+  const mcpPanelText = mcpPanel()?.textContent ?? '';
+  assert.match(mcpPanelText, /a2ui-surface-hub/);
+  assert.match(mcpPanelText, /MCP 2024-11-05/);
+  assert.match(mcpPanelText, /POST \/api\/mcp/);
+  assert.match(mcpPanelText, /MCP 数据（38）/);
+  assert.match(mcpPanelText, /待办事项 \/todos/);
+  assert.match(mcpPanelText, /UI 状态与主题令牌/);
+  assert.match(mcpPanelText, /页面模板布局/);
+  assert.match(mcpPanelText, /可编辑文案节点/);
+  assert.match(mcpPanelText, /a2ui:\/\/surfaces\/todo_list\/todos/);
+  assert.match(mcpPanelText, /可编辑/);
+  assert.match(mcpPanelText, /只读/);
+  for (const toolName of mcp.tools.map((tool: any) => tool.name)) {
+    assert.ok(mcpPanelText.includes(toolName), `MCP panel lists tool ${toolName}`);
+  }
+
+  const searchInput = mcpPanel()!.querySelector(
+    'input[aria-label="搜索可编辑文案节点"]',
+  ) as HTMLInputElement | null;
+  assert.ok(searchInput, 'editable text search rendered');
+  await React.act(async () => {
+    nativeValueSetter.call(searchInput, 'hero_title');
+    searchInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  await waitFor(
+    'editable text filter applies',
+    () =>
+      !!mcpPanel()?.querySelector('button[aria-label="引用节点 hero_title"]') &&
+      !mcpPanel()?.querySelector('button[aria-label="引用节点 cta_title"]'),
+  );
+  await React.act(async () => {
+    (mcpPanel()!.querySelector('button[aria-label="引用节点 hero_title"]') as HTMLButtonElement).click();
+    await sleep(0);
+  });
+  await waitFor('text node sample fills draft', () => chatTextarea()?.value === '把 hero_title 改成 ');
+  assert.equal(
+    (document.querySelector('#a2ui-chat-tab-chat') as HTMLElement).getAttribute('aria-selected'),
+    'true',
+  );
+
+  await clickChatTab('a2ui-chat-tab-mcp');
+  const sampleTool = document.querySelector(
+    'button[aria-label="使用示例：set_ui_state"]',
+  ) as HTMLButtonElement | null;
+  assert.ok(sampleTool, 'tool sample button rendered');
+  await React.act(async () => {
+    sampleTool.click();
+    await sleep(0);
+  });
+  await waitFor('tool sample fills draft', () => chatTextarea()?.value === '把强调色换成 emerald');
+  await setChatDraft('');
+
+  // ---- 10. reset template restores components, order and /ui/* defaults ----
+  await sendChat('重置页面模板');
+  await waitFor(
+    'reset restored hero text',
+    () => (container.querySelector('[data-a2ui-id="hero_title"]')?.textContent ?? '').includes('把设计系统'),
+  );
+  await waitFor(
+    'reset restored UI defaults via updateDataModel',
+    () =>
+      dataValue('/ui/accent') === 'violet' &&
+      dataValue('/ui/base') === 'zinc' &&
+      dataValue('/ui/radius') === 0.625 &&
+      dataValue('/ui/role') === 'engineer' &&
+      dataValue('/ui/notifications') === true &&
+      dataValue('/ui/tabDemo') === 'overview' &&
+      dataValue('/ui/codeTab') === 'template',
+  );
+  assert.ok(container.querySelector('[data-a2ui-id="charts_section"]'), 'charts visible after reset');
+  await waitFor('reset restored canonical section order', () => {
+    const chartsEl = container.querySelector('[data-a2ui-id="charts_section"]');
+    const themesEl = container.querySelector('[data-a2ui-id="themes_section"]');
+    return Boolean(
+      chartsEl &&
+        themesEl &&
+        chartsEl.compareDocumentPosition(themesEl) &
+          dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+  assert.equal(previewNow()?.style.getPropertyValue('--tp-primary'), 'oklch(0.541 0.281 293.009)');
+  assert.equal(previewNow()?.style.getPropertyValue('--tp-radius'), '0.625rem');
+  assert.match(assistantMessages().at(-1)?.textContent ?? '', /重置页面模板/);
+  const resetSnap = await fetchSnapshot();
+  assert.deepEqual(
+    resetSnap.components,
+    originalSnap.components,
+    'reset template equals original SQLite template',
+  );
+  assert.deepEqual(rootOf(resetSnap).children, [
+    'hero_section',
+    'dashboard_section',
+    'components_section',
+    'blocks_section',
+    'charts_section',
+    'themes_section',
+    'protocol_section',
+    'cta_section',
+    'site_footer',
+  ]);
+  assert.deepEqual(resetSnap.data.ui, originalSnap.data.ui, 'UI overrides cleared in SQLite');
+  await waitFor(
+    'runtime converged after reset',
+    () => runtime.lastSeq === resetSnap.seq && runtime.revision === resetSnap.revision,
+  );
+  const mcpAfterReset = (await (await realFetch(`${API}/api/mcp?surface=todo_list`)).json()) as any;
+  assert.equal(
+    mcpAfterReset.dataSources
+      .find((source: any) => source.id === 'ui_state')
+      .resources.find((resource: any) => resource.path === '/ui/accent').value,
+    'violet',
+  );
+
+  // ---- 11. persisted chat history + clear ----
+  const history = (await (await realFetch(`${API}/api/chat?surface=todo_list`)).json()) as any;
+  assert.equal(history.ok, true);
+  assert.equal(history.surfaceId, 'todo_list');
+  assert.equal(history.planner.mode, 'local');
+  assert.equal(history.planner.configured, false);
+  assert.ok(history.messages.length >= 18, 'user + assistant messages persisted');
+  assert.equal(history.messages[0].role, 'user');
+  assert.equal(history.messages[0].content, '把 hero_title 的文案改成「把想法装进数据库。」');
+  for (let index = 0; index < history.messages.length; index += 2) {
+    assert.equal(history.messages[index].role, 'user');
+    assert.equal(history.messages[index + 1].role, 'assistant');
+  }
+  const resetHistoryEntry = history.messages.find(
+    (message: any) =>
+      message.role === 'assistant' &&
+      message.meta?.applied?.some((item: any) => item.type === 'reset_template'),
+  );
+  assert.ok(resetHistoryEntry, 'reset assistant message stored with meta');
+  assert.equal(resetHistoryEntry.meta.operations[0].type, 'reset_template');
+  assert.equal(typeof resetHistoryEntry.meta.revision, 'number');
+  assert.equal(typeof resetHistoryEntry.meta.seq, 'number');
+  const clearHistoryRes = await realFetch(`${API}/api/chat?surface=todo_list`, { method: 'DELETE' });
+  assert.equal(clearHistoryRes.status, 200);
+  const clearedHistory = (await (
+    await realFetch(`${API}/api/chat?surface=todo_list`)
+  ).json()) as any;
+  assert.deepEqual(clearedHistory.messages, []);
+  assert.equal(
+    (await realFetch(`${API}/api/chat?surface=does_not_exist`, { method: 'DELETE' })).status,
+    404,
+  );
+
   await React.act(async () => {
     root.unmount();
   });
   runtime.dispose();
 
+  // ---- 12. configured LLM falls back to local planner on failure ----
+  const llmPort = PORT + 1;
+  const LLM_API = `http://127.0.0.1:${llmPort}`;
+  const llmDb = `/tmp/opencode/a2ui-e2e-llm-${process.pid}.db`;
+  for (const suffix of ['', '-wal', '-shm']) rmSync(llmDb + suffix, { force: true });
+  const llmServer: ChildProcess = spawn(tsxBin, ['server/index.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(llmPort),
+      A2UI_DB_PATH: llmDb,
+      A2UI_LLM_API_KEY: 'test-key',
+      A2UI_LLM_BASE_URL: 'http://127.0.0.1:9/v1',
+      A2UI_LLM_MODEL: 'test-fallback-model',
+      A2UI_LLM_TIMEOUT_MS: '800',
+      OPENAI_API_KEY: '',
+      PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`,
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let llmStderr = '';
+  llmServer.stderr?.on('data', (chunk) => {
+    llmStderr += String(chunk);
+  });
+  try {
+    let llmUp = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const res = await realFetch(`${LLM_API}/api/health`);
+        if (res.ok) {
+          llmUp = true;
+          break;
+        }
+      } catch {
+        /* not up yet */
+      }
+      await sleep(100);
+    }
+    assert.ok(llmUp, `LLM fallback server did not start: ${llmStderr}`);
+    const llmCatalog = (await (await realFetch(`${LLM_API}/api/mcp?surface=todo_list`)).json()) as any;
+    assert.equal(llmCatalog.planner.mode, 'llm');
+    assert.equal(llmCatalog.planner.configured, true);
+    assert.equal(llmCatalog.planner.model, 'test-fallback-model');
+    const fallback = (await (
+      await realFetch(`${LLM_API}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          surfaceId: 'todo_list',
+          message: '把 hero_title 的文案改成「回退规划器生效」',
+        }),
+      })
+    ).json()) as any;
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.planner.mode, 'local');
+    assert.equal(fallback.planner.configured, true);
+    assert.equal(fallback.planner.model, 'local-rule-planner');
+    assert.ok(
+      typeof fallback.fallbackReason === 'string' && fallback.fallbackReason.length > 0,
+      'fallback reason reported',
+    );
+    assert.equal(fallback.applied[0].type, 'edit_text');
+    assert.equal(fallback.changed, true);
+    const llmSnap = (await (await realFetch(`${LLM_API}/api/pages/todos`)).json()) as any;
+    assert.equal(
+      llmSnap.components.find((component: any) => component.id === 'hero_title').text,
+      '回退规划器生效',
+    );
+    const llmHistory = (await (
+      await realFetch(`${LLM_API}/api/chat?surface=todo_list`)
+    ).json()) as any;
+    const lastLlmAssistant = llmHistory.messages.at(-1);
+    assert.equal(lastLlmAssistant.meta.planner.mode, 'local');
+    assert.ok(lastLlmAssistant.meta.fallbackReason);
+  } finally {
+    llmServer.kill('SIGTERM');
+    await sleep(150);
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        rmSync(llmDb + suffix, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   assert.deepEqual(consoleErrors, [], `unexpected console errors:\n${consoleErrors.join('\n')}`);
-  console.log('\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger, showcase sections/tabs/charts/controls');
+  console.log(
+    '\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger, showcase sections/tabs/charts/controls, chat LLM/local edits (text/theme/sections/todos/reset), persisted history, MCP catalog JSON-RPC + panel, LLM fallback',
+  );
 }
 
 const originalError = console.error;

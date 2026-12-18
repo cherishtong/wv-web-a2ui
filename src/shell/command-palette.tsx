@@ -11,6 +11,7 @@ import {
   CornerDownLeft,
   Github,
   ListTodo,
+  MessageSquare,
   Moon,
   Palette,
   Search,
@@ -25,6 +26,7 @@ export interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenDebugger: () => void;
+  onOpenChat: () => void;
 }
 
 interface PaletteItem {
@@ -75,7 +77,12 @@ function PaletteKbd({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function CommandPalette({ open, onOpenChange, onOpenDebugger }: CommandPaletteProps) {
+export function CommandPalette({
+  open,
+  onOpenChange,
+  onOpenDebugger,
+  onOpenChat,
+}: CommandPaletteProps) {
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = React.useState('');
   const [activeIndex, setActiveIndex] = React.useState(0);
@@ -159,6 +166,15 @@ export function CommandPalette({ open, onOpenChange, onOpenDebugger }: CommandPa
         run: () => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark'),
       },
       {
+        id: 'chat',
+        group: '操作',
+        label: '对话编辑页面',
+        hint: '用自然语言实时修改页面，并查看 MCP 数据与能力',
+        keywords: 'chat ai llm mcp edit prompt 对话 修改 页面 助手',
+        icon: MessageSquare,
+        run: onOpenChat,
+      },
+      {
         id: 'debugger',
         group: '操作',
         label: '打开 A2UI 调试器',
@@ -178,7 +194,7 @@ export function CommandPalette({ open, onOpenChange, onOpenDebugger }: CommandPa
           window.open('https://github.com/cherishtong/wv-web-a2ui', '_blank', 'noopener,noreferrer'),
       },
     ];
-  }, [onOpenDebugger, resolvedTheme, setTheme]);
+  }, [onOpenChat, onOpenDebugger, resolvedTheme, setTheme]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
