@@ -73,9 +73,10 @@
 }
 
 @theme inline {
-  --font-sans: 'Inter Variable', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
+  --font-sans: 'Geist Variable', 'Geist', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
     'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -124,6 +125,8 @@
   html {
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
+    scroll-behavior: smooth;
+    scroll-padding-top: 4.5rem;
   }
 
   body {
@@ -148,6 +151,53 @@
 
   ::selection {
     @apply bg-primary/15 text-foreground;
+  }
+}
+
+@layer utilities {
+  /* Faint shadcn-style blueprint grid that fades out toward the hero bottom. */
+  .bg-grid-fade {
+    background-image:
+      linear-gradient(to right, color-mix(in oklab, var(--foreground) 6%, transparent) 1px, transparent 1px),
+      linear-gradient(to bottom, color-mix(in oklab, var(--foreground) 6%, transparent) 1px, transparent 1px);
+    background-size: 64px 64px;
+    -webkit-mask-image: linear-gradient(to bottom, black 0%, rgb(0 0 0 / 0.55) 55%, transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0%, rgb(0 0 0 / 0.55) 55%, transparent 100%);
+  }
+
+  .surface-grid-dark {
+    background-image:
+      radial-gradient(60% 80% at 50% 0%, rgb(255 255 255 / 0.12), transparent 70%),
+      linear-gradient(to right, rgb(255 255 255 / 0.07) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(255 255 255 / 0.07) 1px, transparent 1px);
+    background-size:
+      100% 100%,
+      40px 40px,
+      40px 40px;
+  }
+
+  .page-glow {
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--primary) 9%, transparent),
+      transparent
+    );
+  }
+
+  .dark .page-glow {
+    background: radial-gradient(
+      closest-side,
+      color-mix(in oklab, var(--primary) 14%, transparent),
+      transparent
+    );
+  }
+
+  .card-glow {
+    background-image: radial-gradient(
+      120% 90% at 50% 0%,
+      color-mix(in oklab, var(--foreground) 5%, transparent),
+      transparent 62%
+    );
   }
 }
 

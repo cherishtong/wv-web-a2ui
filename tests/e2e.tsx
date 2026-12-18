@@ -61,9 +61,22 @@ Object.defineProperty(g, 'navigator', { value: dom.window.navigator, configurabl
 g.HTMLElement = dom.window.HTMLElement;
 g.HTMLInputElement = dom.window.HTMLInputElement;
 g.HTMLButtonElement = dom.window.HTMLButtonElement;
+g.HTMLFormElement = dom.window.HTMLFormElement;
+g.HTMLSelectElement = dom.window.HTMLSelectElement;
+g.HTMLTextAreaElement = dom.window.HTMLTextAreaElement;
+g.HTMLLabelElement = dom.window.HTMLLabelElement;
+g.HTMLAnchorElement = dom.window.HTMLAnchorElement;
+g.HTMLDivElement = dom.window.HTMLDivElement;
+g.HTMLSpanElement = dom.window.HTMLSpanElement;
+g.HTMLImageElement = dom.window.HTMLImageElement;
+g.SVGElement = dom.window.SVGElement;
 g.Element = dom.window.Element;
 g.Node = dom.window.Node;
 g.NodeFilter = dom.window.NodeFilter;
+g.DocumentFragment = dom.window.DocumentFragment;
+g.Text = dom.window.Text;
+g.Comment = dom.window.Comment;
+g.HTMLTemplateElement = dom.window.HTMLTemplateElement;
 g.DOMRect = dom.window.DOMRect;
 g.Event = dom.window.Event;
 g.CustomEvent = dom.window.CustomEvent;
@@ -297,7 +310,7 @@ async function main(): Promise<void> {
   assert.equal(container.querySelectorAll('[role="checkbox"]').length, 4);
 
   // ---- toggle is optimistic and converges ----
-  const rows = () => Array.from(container.querySelectorAll('[data-slot="a2ui-list"] > *'));
+  const rows = () => Array.from(container.querySelectorAll('[data-a2ui-id="todos_list"] > *'));
   const targetTitle = '写一条 E2E 测试';
   const rowFor = (title: string) => rows().find((row) => row.textContent?.includes(title));
   const targetRow = rowFor(targetTitle)!;
@@ -495,13 +508,323 @@ async function main(): Promise<void> {
   await waitFor('debugger panel closes', () => !debuggerEl());
   assert.equal(document.querySelector('[data-debug-highlight]'), null, 'highlight overlay removed on close');
 
+  // ---- showcase template: rich sections, charts, table, tabs, controls ----
+  const dataValue = (path: string) =>
+    runtime.processor.model.getSurface(runtime.surfaceId)?.dataModel.get(path);
+  const clickEl = async (el: Element | null, label: string) => {
+    assert.ok(el, `${label} should exist`);
+    await React.act(async () => {
+      (el as HTMLElement).click();
+      await sleep(0);
+    });
+  };
+  const pointerEvent = (type: 'pointerdown' | 'pointerup', el: Element) => {
+    const event = new dom.window.MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+    });
+    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+    Object.defineProperty(event, 'pointerId', { value: 1 });
+    Object.defineProperty(event, 'isPrimary', { value: true });
+    el.dispatchEvent(event);
+  };
+  const openSelect = async (trigger: Element | null, label: string) => {
+    assert.ok(trigger, `${label} trigger should exist`);
+    await React.act(async () => {
+      pointerEvent('pointerdown', trigger);
+      await sleep(20);
+    });
+  };
+  const chooseOption = async (option: Element | null, label: string) => {
+    assert.ok(option, `${label} option should exist`);
+    await React.act(async () => {
+      option.dispatchEvent(
+        new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+      );
+      await sleep(20);
+    });
+  };
+
+  for (const sectionId of [
+    'hero_section',
+    'dashboard_section',
+    'components_section',
+    'blocks_section',
+    'charts_section',
+    'themes_section',
+    'protocol_section',
+    'cta_section',
+    'site_footer',
+  ]) {
+    assert.ok(
+      container.querySelector(`[data-a2ui-id="${sectionId}"]`),
+      `section ${sectionId} rendered from template`,
+    );
+  }
+
+  // DataTable: columns, project rows, status badges, avatars and bound progress cells.
+  const dashTable = container.querySelector('[data-a2ui-id="dash_projects_table"]')!;
+  assert.ok(dashTable, 'DataTable rendered');
+  assert.equal(dashTable.querySelectorAll('thead th').length, 5, 'DataTable renders 5 columns');
+  assert.equal(dashTable.querySelectorAll('tbody tr').length, 5, 'DataTable renders 5 project rows');
+  assert.match(dashTable.textContent ?? '', /A2UI Surface Runtime/);
+  assert.match(dashTable.textContent ?? '', /Theme Studio 主题工坊/);
+  assert.equal(
+    dashTable.querySelectorAll('tbody [role="progressbar"]').length,
+    5,
+    'DataTable renders progress cells',
+  );
+  assert.equal(
+    dashTable.querySelector('tbody [role="progressbar"]')?.getAttribute('aria-valuenow'),
+    '86',
+  );
+
+  // Charts: SVG primitives rendered from bound datasets.
+  assert.ok(
+    container.querySelector('[data-a2ui-id="dash_traffic_chart"] svg[role="img"][aria-label="面积图"]'),
+    'area chart svg rendered',
+  );
+  assert.ok(
+    container.querySelector('[data-a2ui-id="dash_sources_chart"] svg[role="img"][aria-label="环形图"]'),
+    'donut chart svg rendered',
+  );
+  assert.ok(
+    container.querySelector('[data-a2ui-id="charts_bar_chart"] svg[role="img"][aria-label="柱状图"]'),
+    'bar chart svg rendered',
+  );
+  assert.equal(
+    container.querySelectorAll('[data-slot="a2ui-sparkline"] svg').length,
+    4,
+    'sparklines render',
+  );
+  assert.equal(
+    container
+      .querySelector('[data-a2ui-id="charts_spark_rating_progress"] [role="progressbar"]')
+      ?.getAttribute('aria-valuenow'),
+    '98',
+  );
+  assert.equal(
+    container
+      .querySelector('[data-a2ui-id="charts_spark_cache_progress"] [role="progressbar"]')
+      ?.getAttribute('aria-valuenow'),
+    '86',
+  );
+  assert.equal(
+    container
+      .querySelector('[data-a2ui-id="dash_region_0_progress"] [role="progressbar"]')
+      ?.getAttribute('aria-valuenow'),
+    '38',
+    'region progress bound to /demo/regions/0/share',
+  );
+
+  // Component Tabs: coordinated triggers write /ui/tabDemo and swap the active panel.
+  assert.equal(dataValue('/ui/tabDemo'), 'overview');
+  assert.equal(container.querySelectorAll('[role="tab"]').length, 6, '3 demo + 3 protocol triggers');
+  assert.equal(container.querySelectorAll('[role="tabpanel"]').length, 2, 'one active panel per tab group');
+  assert.ok(container.querySelector('[data-a2ui-id="tabs_demo_overview"]'));
+  assert.equal(container.querySelector('[data-a2ui-id="tabs_demo_analytics"]'), null);
+  assert.equal(
+    container.querySelector('[data-a2ui-id="tabs_overview_live_value"]')?.textContent,
+    'overview',
+  );
+  await clickEl(
+    container.querySelector('[data-a2ui-id="tabs_demo_trigger_analytics"]'),
+    'analytics tab trigger',
+  );
+  assert.equal(dataValue('/ui/tabDemo'), 'analytics');
+  assert.equal(
+    container.querySelector('[data-a2ui-id="tabs_demo_trigger_analytics"]')?.getAttribute('aria-selected'),
+    'true',
+  );
+  assert.equal(
+    container.querySelector('[data-a2ui-id="tabs_demo_trigger_overview"]')?.getAttribute('aria-selected'),
+    'false',
+  );
+  assert.equal(container.querySelector('[data-a2ui-id="tabs_demo_overview"]'), null);
+  assert.ok(
+    container.querySelector(
+      '[data-a2ui-id="tabs_demo_analytics"] [data-a2ui-id="tabs_analytics_chart"] svg[role="img"]',
+    ),
+    'analytics tab mounts its chart',
+  );
+  assert.equal(container.querySelectorAll('[role="tabpanel"]').length, 2);
+
+  await clickEl(
+    container.querySelector('[data-a2ui-id="tabs_demo_trigger_settings"]'),
+    'settings tab trigger',
+  );
+  assert.equal(dataValue('/ui/tabDemo'), 'settings');
+  const settingsPanel = container.querySelector('[data-a2ui-id="tabs_demo_settings"]')!;
+  assert.ok(settingsPanel, 'settings panel mounted');
+  const twoFactor = settingsPanel.querySelector(
+    '[data-a2ui-id="tabs_two_factor_switch"] [role="switch"]',
+  ) as HTMLButtonElement | null;
+  assert.equal(twoFactor?.getAttribute('aria-checked'), 'true');
+  await clickEl(twoFactor, 'two-factor switch');
+  assert.equal(twoFactor?.getAttribute('aria-checked'), 'false');
+  assert.equal(dataValue('/ui/twoFactor'), false, 'switch writes /ui/twoFactor');
+  // Public profile switch lives in the same panel and starts false.
+  const publicProfile = settingsPanel.querySelector(
+    '[data-a2ui-id="tabs_public_profile_switch"] [role="switch"]',
+  ) as HTMLButtonElement | null;
+  assert.equal(publicProfile?.getAttribute('aria-checked'), 'false');
+  await clickEl(publicProfile, 'public profile switch');
+  assert.equal(dataValue('/ui/publicProfile'), true);
+  assert.equal(container.querySelectorAll('[role="tabpanel"]').length, 2);
+
+  // Protocol tabs: line variant switching replaces CodeBlock content.
+  assert.equal(dataValue('/ui/codeTab'), 'template');
+  assert.ok(container.querySelector('[data-a2ui-id="protocol_code_template"]'));
+  assert.equal(container.querySelector('[data-a2ui-id="protocol_code_action"]'), null);
+  assert.match(
+    container.querySelector('[data-a2ui-id="protocol_tab_template"]')?.textContent ?? '',
+    /todos_list/,
+  );
+  await clickEl(
+    container.querySelector('[data-a2ui-id="protocol_tab_trigger_action"]'),
+    'action code tab',
+  );
+  assert.equal(dataValue('/ui/codeTab'), 'action');
+  assert.equal(container.querySelector('[data-a2ui-id="protocol_code_template"]'), null);
+  const actionPanel = container.querySelector('[data-a2ui-id="protocol_tab_action"]');
+  assert.ok(actionPanel, 'action code panel mounted');
+  assert.match(actionPanel?.textContent ?? '', /set_todo_done/);
+  assert.equal(container.querySelectorAll('[role="tabpanel"]').length, 2);
+  await clickEl(
+    container.querySelector('[data-a2ui-id="protocol_tab_trigger_stream"]'),
+    'stream code tab',
+  );
+  assert.equal(dataValue('/ui/codeTab'), 'stream');
+  assert.match(
+    container.querySelector('[data-a2ui-id="protocol_tab_stream"]')?.textContent ?? '',
+    /lastSeq/,
+  );
+
+  // FAQ Accordion: single-open behavior driven by item buttons.
+  const faq = container.querySelector('[data-a2ui-id="protocol_faq"]')!;
+  const faqTriggers = Array.from(faq.querySelectorAll('button[aria-expanded]'));
+  assert.equal(faqTriggers.length, 4, 'FAQ renders 4 accordion items');
+  const faqRegions = Array.from(faq.querySelectorAll('[role="region"]'));
+  assert.equal(faqRegions.length, 4);
+  assert.equal(faqTriggers[0].getAttribute('aria-expanded'), 'true');
+  assert.equal(faqRegions[0].hasAttribute('hidden'), false);
+  assert.equal(faqTriggers[1].getAttribute('aria-expanded'), 'false');
+  assert.equal(faqRegions[1].hasAttribute('hidden'), true);
+  await React.act(async () => {
+    (faqTriggers[1] as HTMLButtonElement).click();
+    await sleep(0);
+  });
+  assert.equal(faqTriggers[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(faqRegions[1].hasAttribute('hidden'), false);
+  assert.equal(faqTriggers[0].getAttribute('aria-expanded'), 'false', 'previous item collapses');
+  assert.equal(faqRegions[0].hasAttribute('hidden'), true);
+
+  // Showcase Switch: shared /ui/notifications binding updates every bound switch.
+  const notifications = container.querySelector(
+    '[data-a2ui-id="form_notifications_switch"] [role="switch"]',
+  ) as HTMLButtonElement | null;
+  const statusNotifications = container.querySelector(
+    '[data-a2ui-id="status_notifications_switch"] [role="switch"]',
+  ) as HTMLButtonElement | null;
+  assert.equal(notifications?.getAttribute('aria-checked'), 'true');
+  assert.equal(statusNotifications?.getAttribute('aria-checked'), 'true');
+  await clickEl(notifications, 'notifications switch');
+  assert.equal(dataValue('/ui/notifications'), false);
+  assert.equal(statusNotifications?.getAttribute('aria-checked'), 'false', 'status switch stays bound');
+
+  // Theme studio: ColorSwatches and Slider drive ThemePreview tokens.
+  assert.equal(dataValue('/ui/base'), 'zinc');
+  assert.equal(dataValue('/ui/accent'), 'violet');
+  assert.equal(dataValue('/ui/radius'), 0.625);
+  const preview = container.querySelector(
+    '[data-a2ui-id="theme_preview"] [data-slot="theme-preview"]',
+  ) as HTMLElement | null;
+  assert.ok(preview, 'ThemePreview rendered');
+  assert.equal(preview?.getAttribute('data-appearance'), 'light');
+  assert.equal(preview?.style.getPropertyValue('--tp-primary'), 'oklch(0.541 0.281 293.009)');
+  assert.equal(preview?.style.getPropertyValue('--tp-radius'), '0.625rem');
+
+  const swatches = Array.from(
+    container.querySelectorAll('[data-a2ui-id="themes_accent_swatches"] button'),
+  ) as HTMLButtonElement[];
+  assert.equal(swatches.length, 6, '6 accent swatches rendered');
+  const emeraldSwatch = swatches.find((button) => button.textContent?.includes('Emerald'))!;
+  assert.ok(emeraldSwatch, 'Emerald swatch exists');
+  await clickEl(emeraldSwatch, 'Emerald swatch');
+  assert.equal(dataValue('/ui/accent'), 'emerald');
+  assert.equal(emeraldSwatch.getAttribute('aria-pressed'), 'true');
+  assert.equal(
+    container.querySelector('[data-a2ui-id="themes_accent_value"]')?.textContent,
+    'emerald',
+  );
+  assert.equal(
+    preview?.style.getPropertyValue('--tp-primary'),
+    'oklch(0.508 0.118 165.612)',
+    'ThemePreview accent token updated',
+  );
+
+  const radiusThumb = container.querySelector(
+    '[data-a2ui-id="themes_radius_slider"] [role="slider"]',
+  ) as HTMLElement | null;
+  assert.ok(radiusThumb, 'radius slider thumb rendered');
+  assert.equal(radiusThumb?.getAttribute('aria-valuenow'), '0.625');
+  await React.act(async () => {
+    radiusThumb?.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+    );
+    await sleep(0);
+  });
+  assert.equal(dataValue('/ui/radius'), 0.75, 'slider keyboard step writes /ui/radius');
+  assert.equal(radiusThumb?.getAttribute('aria-valuenow'), '0.75');
+  assert.equal(
+    preview?.style.getPropertyValue('--tp-radius'),
+    '0.75rem',
+    'ThemePreview radius token updated',
+  );
+  assert.match(
+    container.querySelector('[data-a2ui-id="themes_radius_slider"]')?.textContent ?? '',
+    /0\.75rem/,
+  );
+
+  // Select: displays the bound label and writes the chosen option back to /ui/role.
+  const roleSelect = container.querySelector('[data-a2ui-id="form_role"]')!;
+  assert.match(roleSelect.textContent ?? '', /前端工程师/);
+  const roleTrigger = roleSelect.querySelector('button[role="combobox"]') as HTMLButtonElement | null;
+  assert.ok(roleTrigger, 'role select trigger rendered');
+  await openSelect(roleTrigger, 'role select');
+  assert.equal(roleTrigger?.getAttribute('aria-expanded'), 'true', 'role select opens');
+  const options = Array.from(document.querySelectorAll('[role="option"]')) as HTMLElement[];
+  assert.ok(options.length > 0, 'role select opens a listbox in a portal');
+  const designerOption = options.find((option) => option.textContent?.includes('产品设计师'));
+  await chooseOption(designerOption ?? null, 'designer');
+  assert.equal(dataValue('/ui/role'), 'designer');
+  assert.match(roleSelect.textContent ?? '', /产品设计师/);
+
+  // Themes Select: picking a neutral base re-computes ThemePreview surface tokens.
+  const baseSelect = container.querySelector('[data-a2ui-id="themes_base_select"]')!;
+  assert.match(baseSelect.textContent ?? '', /Zinc/);
+  const baseTrigger = baseSelect.querySelector('button[role="combobox"]') as HTMLButtonElement | null;
+  assert.ok(baseTrigger, 'base select trigger rendered');
+  await openSelect(baseTrigger, 'base select');
+  const baseOptions = Array.from(document.querySelectorAll('[role="option"]')) as HTMLElement[];
+  const slateOption = baseOptions.find((option) => option.textContent?.includes('Slate'));
+  await chooseOption(slateOption ?? null, 'Slate');
+  assert.equal(dataValue('/ui/base'), 'slate');
+  assert.match(baseSelect.textContent ?? '', /Slate/);
+  assert.equal(
+    preview?.style.getPropertyValue('--tp-bg'),
+    'oklch(0.984 0.003 247.858)',
+    'ThemePreview base surface updated',
+  );
+
   await React.act(async () => {
     root.unmount();
   });
   runtime.dispose();
 
   assert.deepEqual(consoleErrors, [], `unexpected console errors:\n${consoleErrors.join('\n')}`);
-  console.log('\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger');
+  console.log('\n✓ E2E passed: bootstrap, SSE, optimistic add/toggle/delete, rollback, IME guard, empty-title guard, gap resync, multi-tab sync, live debugger, showcase sections/tabs/charts/controls');
 }
 
 const originalError = console.error;
