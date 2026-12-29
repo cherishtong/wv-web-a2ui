@@ -9,7 +9,6 @@ import {
   Trash2,
   TriangleAlert,
   Undo2,
-  Unplug,
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -49,11 +48,6 @@ const kindMeta: Record<
     label: '错误',
     icon: TriangleAlert,
     chip: 'border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300',
-  },
-  gap: {
-    label: '缺口',
-    icon: Unplug,
-    chip: 'border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-300',
   },
 };
 

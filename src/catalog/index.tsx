@@ -37,6 +37,7 @@ import { ThemePreview } from '@/ui/theme-preview';
 import { useTheme } from '@/shell/theme-provider';
 import { AreaChart, BarChart, DonutChart, Sparkline } from '@/ui/charts';
 import { iconMap } from './icons';
+import { MetaTextImpl, SecretFormImpl, SecretTextImpl, VaultImpl } from '@/vault/components';
 
 type BuildChild = (id: string, basePath?: string) => React.ReactNode;
 
@@ -1504,6 +1505,10 @@ const implementations = [
   createComponentImplementation(catalogApis.BarChart as any, BarChartImpl as any),
   createComponentImplementation(catalogApis.DonutChart as any, DonutChartImpl as any),
   createComponentImplementation(catalogApis.Sparkline as any, SparklineImpl as any),
+  createComponentImplementation(catalogApis.SecretText as any, SecretTextImpl as any),
+  createComponentImplementation(catalogApis.MetaText as any, MetaTextImpl as any),
+  createComponentImplementation(catalogApis.SecretForm as any, SecretFormImpl as any),
+  createComponentImplementation(catalogApis.Vault as any, VaultImpl as any),
 ];
 
 export const shadcnCatalog = new Catalog(CATALOG_ID, '1.0', implementations as any, []);

@@ -1,0 +1,305 @@
+{
+  "id": "todo.list",
+  "route": "/todo",
+  "title": "待办",
+  "icon": "list-todo",
+  "state": {
+    "newTodo": "",
+    "todos": []
+  },
+  "data": {
+    "/todos": {
+      "tool": "todo__list",
+      "cache": "persist"
+    }
+  },
+  "actions": {
+    "add": {
+      "tool": "todo__add",
+      "generate": [
+        "id"
+      ],
+      "validate": {
+        "title": {
+          "required": "请输入待办内容",
+          "maxLength": 200
+        }
+      },
+      "optimistic": [
+        {
+          "op": "append",
+          "path": "/todos",
+          "value": {
+            "id": {
+              "$ctx": "id"
+            },
+            "title": {
+              "$ctx": "title"
+            },
+            "done": false
+          }
+        },
+        {
+          "op": "set",
+          "path": "/newTodo",
+          "value": ""
+        }
+      ]
+    },
+    "set_done": {
+      "tool": "todo__set_done",
+      "optimistic": [
+        {
+          "op": "update",
+          "path": "/todos",
+          "match": {
+            "id": {
+              "$ctx": "id"
+            }
+          },
+          "set": {
+            "done": {
+              "$ctx": "done"
+            }
+          }
+        }
+      ]
+    },
+    "remove": {
+      "tool": "todo__remove",
+      "optimistic": [
+        {
+          "op": "remove",
+          "path": "/todos",
+          "match": {
+            "id": {
+              "$ctx": "id"
+            }
+          }
+        }
+      ]
+    },
+    "clear_done": {
+      "tool": "todo__clear_done",
+      "optimistic": [
+        {
+          "op": "remove",
+          "path": "/todos",
+          "match": {
+            "done": true
+          }
+        }
+      ]
+    }
+  },
+  "aliases": {
+    "title": [
+      "标题",
+      "主标题"
+    ],
+    "lead": [
+      "副标题",
+      "说明"
+    ],
+    "composer": [
+      "输入框"
+    ],
+    "footer": [
+      "底部"
+    ]
+  },
+  "components": [
+    {
+      "id": "root",
+      "component": "Column",
+      "gap": 6,
+      "className": "mx-auto w-full max-w-3xl px-4 py-10 sm:px-6",
+      "children": [
+        "heading",
+        "card"
+      ]
+    },
+    {
+      "id": "heading",
+      "component": "Column",
+      "gap": 1,
+      "children": [
+        "title",
+        "lead"
+      ]
+    },
+    {
+      "id": "title",
+      "component": "Text",
+      "text": "待办",
+      "variant": "h1",
+      "className": "text-2xl font-semibold tracking-tight"
+    },
+    {
+      "id": "lead",
+      "component": "Text",
+      "text": "要做的事都记在这里。",
+      "variant": "muted"
+    },
+    {
+      "id": "card",
+      "component": "Card",
+      "className": "overflow-hidden",
+      "children": [
+        "composer",
+        "items",
+        "footer"
+      ]
+    },
+    {
+      "id": "composer",
+      "component": "Row",
+      "gap": 2,
+      "align": "stretch",
+      "className": "w-full",
+      "children": [
+        "new_title",
+        "add_button"
+      ]
+    },
+    {
+      "id": "new_title",
+      "component": "Input",
+      "className": "flex-1",
+      "value": {
+        "@path": "/newTodo"
+      },
+      "placeholder": "添加一条待办，按回车保存",
+      "submitAction": {
+        "event": {
+          "name": "add",
+          "context": {
+            "title": {
+              "@path": "/newTodo"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "add_button",
+      "component": "Button",
+      "label": "添加",
+      "icon": "plus",
+      "className": "shrink-0",
+      "action": {
+        "event": {
+          "name": "add",
+          "context": {
+            "title": {
+              "@path": "/newTodo"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "items",
+      "component": "List",
+      "className": "gap-0.5 py-0.5",
+      "children": {
+        "componentId": "item",
+        "path": "/todos"
+      },
+      "empty": "empty"
+    },
+    {
+      "id": "item",
+      "component": "Row",
+      "gap": 3,
+      "className": "group -mx-2 rounded-lg px-2 py-2.5 transition-colors duration-150 hover:bg-accent/60",
+      "children": [
+        "item_done",
+        "item_title",
+        "item_remove"
+      ]
+    },
+    {
+      "id": "item_done",
+      "component": "Checkbox",
+      "checked": {
+        "@path": "done"
+      },
+      "label": "切换待办完成状态",
+      "action": {
+        "event": {
+          "name": "set_done",
+          "context": {
+            "id": {
+              "@path": "id"
+            },
+            "done": {
+              "@path": "done"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "item_title",
+      "component": "Text",
+      "text": {
+        "@path": "title"
+      },
+      "variant": "body",
+      "strike": {
+        "@path": "done"
+      },
+      "className": "flex-1 break-words"
+    },
+    {
+      "id": "item_remove",
+      "component": "Button",
+      "variant": "ghost",
+      "size": "icon",
+      "icon": "trash-2",
+      "title": "删除待办",
+      "action": {
+        "event": {
+          "name": "remove",
+          "context": {
+            "id": {
+              "@path": "id"
+            }
+          }
+        }
+      },
+      "className": "shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+    },
+    {
+      "id": "empty",
+      "component": "EmptyState",
+      "icon": "list-todo",
+      "title": "还没有待办",
+      "description": "在上方写下第一件要做的事，按回车添加。"
+    },
+    {
+      "id": "footer",
+      "component": "Row",
+      "gap": 2,
+      "justify": "end",
+      "className": "w-full pt-1",
+      "children": [
+        "clear_button"
+      ]
+    },
+    {
+      "id": "clear_button",
+      "component": "Button",
+      "variant": "ghost",
+      "size": "sm",
+      "label": "清空已完成",
+      "action": {
+        "event": {
+          "name": "clear_done",
+          "context": {}
+        }
+      }
+    }
+  ]
+}

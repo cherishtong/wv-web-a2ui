@@ -547,6 +547,60 @@ export const SparklineApi = {
     .strict(),
 };
 
+// ---- vault: secrets stay inside these components and never enter the data model ----
+
+export const SecretTextApi = {
+  name: 'SecretText',
+  schema: z
+    .object({
+      /** Row id inside a list template; the secret itself is read by the component, never bound. */
+      rowId: dString.optional(),
+      field: z.enum(['account', 'password', 'note']).optional(),
+      name: z.string().max(20).optional(),
+      masked: z.boolean().optional(),
+      eye: z.boolean().optional(),
+      icon: z.boolean().optional(),
+      className,
+    })
+    .strict(),
+};
+
+export const MetaTextApi = {
+  name: 'MetaText',
+  schema: z.object({ value: z.unknown(), className }).strict(),
+};
+
+export const SecretFormApi = {
+  name: 'SecretForm',
+  schema: z.object({ className }).strict(),
+};
+
+export const VaultApi = {
+  name: 'Vault',
+  schema: z
+    .object({
+      kind: z.enum([
+        'setup',
+        'unlock',
+        'unlocked',
+        'status',
+        'meta',
+        'search',
+        'new',
+        'lock',
+        'categories',
+        'copy',
+        'edit',
+        'remove',
+      ]),
+      field: z.enum(['account', 'password', 'note']).optional(),
+      rowId: dString.optional(),
+      children: ChildListSchema.optional(),
+      className,
+    })
+    .strict(),
+};
+
 /** All component APIs keyed by component type. Server validates templates with these. */
 export const catalogApis = {
   Column: ColumnApi,
@@ -586,6 +640,10 @@ export const catalogApis = {
   BarChart: BarChartApi,
   DonutChart: DonutChartApi,
   Sparkline: SparklineApi,
+  SecretText: SecretTextApi,
+  MetaText: MetaTextApi,
+  SecretForm: SecretFormApi,
+  Vault: VaultApi,
 } as const;
 
 export type ComponentType = keyof typeof catalogApis;

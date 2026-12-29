@@ -4,38 +4,39 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  /* 浅色：宣纸与墨色，取自 cherishtong.github.io 的纸墨配色 */
   --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
+  --background: #f3ede1;
+  --foreground: #211e1a;
+  --card: #fbf7ef;
+  --card-foreground: #211e1a;
+  --popover: #fbf7ef;
+  --popover-foreground: #211e1a;
+  --primary: #8c1f28;
+  --primary-foreground: #f7f1e6;
+  --secondary: #e9dfce;
+  --secondary-foreground: #211e1a;
+  --muted: #ece4d6;
+  --muted-foreground: #6e675c;
+  --accent: #e7dcc9;
+  --accent-foreground: #211e1a;
+  --destructive: #a93a2f;
+  --border: #e0d6c4;
+  --input: #d8ccb9;
+  --ring: #b08d57;
+  --chart-1: #8c1f28;
+  --chart-2: #b08d57;
+  --chart-3: #2f5d62;
+  --chart-4: #4f6b57;
+  --chart-5: #b8862b;
+  --sidebar: #ece4d3;
+  --sidebar-foreground: #211e1a;
+  --sidebar-primary: #8c1f28;
+  --sidebar-primary-foreground: #f7f1e6;
+  --sidebar-accent: #e0d3bd;
+  --sidebar-accent-foreground: #211e1a;
+  --sidebar-border: #ddd2bd;
+  --sidebar-ring: #b08d57;
 }
 
 .dark {

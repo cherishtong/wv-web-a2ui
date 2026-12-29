@@ -9,8 +9,8 @@ import {
 } from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import {
-  Check,
   Database,
+  History,
   LoaderCircle,
   MessageSquare,
   RefreshCw,
@@ -21,43 +21,26 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CapabilityCatalog,
   ChatMessageRecord,
   ChatProviderInfo,
   ChatSendResponse,
-  McpCatalogResponse,
-  McpDataResource,
-  McpEditableText,
-  McpToolDescriptor,
+  EditableText,
+  ToolInfo,
 } from '@shared/chat';
+import type { PageVersionInfo } from '@shared/protocol';
 import { cn } from '@/lib/utils';
 import { buttonVariants } from '@/ui/button';
 
 export interface ChatPanelProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  surfaceId: string;
+  pageId: string;
+  /** Published version of the open page; the catalog is read again when it changes. */
+  version: number;
 }
 
-type ChatTab = 'chat' | 'mcp';
-
-const SUGGESTIONS = [
-  '把主标题改成「把想法装进数据库」',
-  '把强调色换成 emerald',
-  '隐藏图表区块',
-  '添加待办：检查 MCP 能力面板',
-];
-
-function previewJson(value: unknown, max = 900): string {
-  let json: string;
-  try {
-    json = JSON.stringify(value, null, 2) ?? 'undefined';
-  } catch {
-    json = String(value);
-  }
-  return json.length > max
-    ? `${json.slice(0, max)}\n…（共 ${json.length} 字符，完整内容可通过 MCP resources/read 读取）`
-    : json;
-}
+type ChatTab = 'chat' | 'versions' | 'mcp';
 
 function schemaType(schema: Record<string, unknown>): string {
   if (Array.isArray(schema.enum)) {
@@ -83,8 +66,8 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
         {isUser
           ? '你'
           : meta?.planner?.mode === 'llm'
-            ? `A2UI 助手 · ${meta.planner.model}`
-            : 'A2UI 助手 · 本地规划器'}
+            ? `管家 · ${meta.planner.model}`
+            : '管家 · 内置规则'}
       </span>
       <div
         className={cn(
@@ -115,61 +98,29 @@ function MessageBubble({ message }: { message: ChatMessageRecord }) {
             >
               <Wrench aria-hidden="true" className="size-2.5" />
               {call.name}
-              {call.ok ? ' ✓' : ' ✗'}
+              {call.ok ? ' ✓' : ` ✗ ${call.error ?? ''}`}
             </li>
-          ))}
-        </ul>
-      ) : null}
-      {meta?.applied?.length ? (
-        <ul aria-label="已应用的修改" className="flex flex-wrap gap-1">
-          {meta.applied.map((item, index) => (
-            <li
-              key={`${item.type}-${index}`}
-              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300"
-            >
-              <Check aria-hidden="true" className="size-2.5" />
-              {item.summary}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {meta?.errors?.length ? (
-        <ul role="alert" className="flex flex-col gap-0.5 text-[11px] text-destructive">
-          {meta.errors.map((error, index) => (
-            <li key={index}>• {error}</li>
           ))}
         </ul>
       ) : null}
       {meta?.fallbackReason ? (
         <p className="text-[10px] text-amber-600 dark:text-amber-400">
           {meta?.planner?.mode === 'llm'
-            ? `LLM 后续调用中断，已应用的 MCP 工具修改仍保留：${meta.fallbackReason}`
-            : `LLM 调用失败，已回退到本地规划器：${meta.fallbackReason}`}
+            ? `大模型中途断开，已完成的操作保留：${meta.fallbackReason}`
+            : `大模型不可用，改用内置规则：${meta.fallbackReason}`}
         </p>
       ) : null}
     </div>
   );
 }
 
-function EditableTextsBlock({
-  resource,
-  search,
-  onSearchChange,
-  onPick,
-}: {
-  resource: McpDataResource;
-  search: string;
-  onSearchChange: (value: string) => void;
-  onPick: (prompt: string) => void;
-}) {
-  const texts = Array.isArray(resource.value) ? (resource.value as McpEditableText[]) : [];
+function EditableTextsBlock({ texts, onPick }: { texts: EditableText[]; onPick: (prompt: string) => void }) {
+  const [search, setSearch] = useState('');
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return texts;
     return texts.filter((item) =>
-      `${item.nodeId} ${item.text} ${item.section ?? ''} ${item.component}`
-        .toLowerCase()
-        .includes(query),
+      `${item.nodeId} ${item.text} ${item.component}`.toLowerCase().includes(query),
     );
   }, [texts, search]);
   const visible = filtered.slice(0, 80);
@@ -178,11 +129,10 @@ function EditableTextsBlock({
     <div className="rounded-lg border border-border/70 bg-muted/15 p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-xs font-medium">{resource.title}</p>
-          <p className="font-mono text-[10px] text-muted-foreground">/@template/editable-texts</p>
+          <p className="text-xs font-medium">可以直接修改的文案</p>
         </div>
         <span className="rounded-full border bg-background/70 px-1.5 py-px font-mono text-[9px] text-muted-foreground">
-          {texts.length} 个节点 · 点击填入指令
+          {texts.length} 处 · 点击填入
         </span>
       </div>
       <div className="relative mt-2">
@@ -193,9 +143,9 @@ function EditableTextsBlock({
         <input
           type="search"
           aria-label="搜索可编辑文案节点"
-          placeholder="搜索节点 ID、文案或区块…"
+          placeholder="搜索文案或组件 id…"
           value={search}
-          onChange={(event) => onSearchChange(event.target.value)}
+          onChange={(event) => setSearch(event.target.value)}
           className="h-8 w-full rounded-lg border bg-background pr-2 pl-7 text-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30"
         />
       </div>
@@ -208,8 +158,8 @@ function EditableTextsBlock({
               key={item.nodeId}
               type="button"
               aria-label={`引用节点 ${item.nodeId}`}
-              title={`把 ${item.nodeId} 改成 `}
-              onClick={() => onPick(`把 ${item.nodeId} 改成 `)}
+              title={`把 ${item.nodeId} 改成`}
+              onClick={() => onPick(`把 ${item.nodeId} 改成`)}
               className="flex w-full items-start gap-2 rounded-md border border-border/60 bg-background/70 px-2 py-1.5 text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               <span className="mt-px shrink-0 rounded border bg-muted/40 px-1 py-px font-mono text-[9px] text-muted-foreground">
@@ -234,7 +184,7 @@ function EditableTextsBlock({
   );
 }
 
-function ToolCard({ tool, onPick }: { tool: McpToolDescriptor; onPick: () => void }) {
+function ToolCard({ tool, onPick }: { tool: ToolInfo; onPick: () => void }) {
   const entries = Object.entries(tool.inputSchema.properties ?? {});
   const required = new Set(tool.inputSchema.required ?? []);
   return (
@@ -244,14 +194,16 @@ function ToolCard({ tool, onPick }: { tool: McpToolDescriptor; onPick: () => voi
           <p className="text-xs font-semibold">{tool.title}</p>
           <p className="mt-0.5 font-mono text-[10px] text-primary">{tool.name}</p>
         </div>
-        <button
-          type="button"
-          aria-label={`使用示例：${tool.name}`}
-          onClick={onPick}
-          className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'shrink-0')}
-        >
-          填入示例
-        </button>
+        {tool.example ? (
+          <button
+            type="button"
+            aria-label={`使用示例：${tool.name}`}
+            onClick={onPick}
+            className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'shrink-0')}
+          >
+            填入示例
+          </button>
+        ) : null}
       </div>
       <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{tool.description}</p>
       <div className="mt-2 flex flex-wrap gap-1">
@@ -273,16 +225,58 @@ function ToolCard({ tool, onPick }: { tool: McpToolDescriptor; onPick: () => voi
           ))
         )}
       </div>
-      <p className="mt-1.5 text-[10px] text-muted-foreground">示例：{tool.samplePrompt}</p>
+      {tool.example ? <p className="mt-1.5 text-[10px] text-muted-foreground">示例：{tool.example}</p> : null}
     </div>
   );
 }
 
-export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
+const SOURCE_LABEL: Record<PageVersionInfo['source'], string> = { plugin: '插件', user: '你', agent: '管家' };
+
+function VersionList({
+  versions,
+  busy,
+  onRestore,
+}: {
+  versions: PageVersionInfo[];
+  busy: boolean;
+  onRestore: (version: number) => void;
+}) {
+  return (
+    <ol className="flex flex-col gap-1.5">
+      {versions.map((item) => (
+        <li key={item.id} className="flex items-center gap-3 rounded-lg border bg-card px-2.5 py-2">
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-medium" title={item.note}>
+              {item.note}
+            </p>
+            <p className="mt-0.5 text-[10px] text-muted-foreground">
+              版本 {item.version} · {SOURCE_LABEL[item.source]} · {new Date(item.createdAt).toLocaleString('zh-CN')}
+            </p>
+          </div>
+          {item.current ? (
+            <span className="shrink-0 text-[11px] text-muted-foreground">当前</span>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              aria-label={`恢复到版本 ${item.version}`}
+              onClick={() => onRestore(item.version)}
+              className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'shrink-0')}
+            >
+              恢复
+            </button>
+          )}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+export function ChatPanel({ open, onOpenChange, pageId, version }: ChatPanelProps) {
   const [tab, setTab] = useState<ChatTab>('chat');
   const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
   const [planner, setPlanner] = useState<ChatProviderInfo | null>(null);
-  const [catalog, setCatalog] = useState<McpCatalogResponse | null>(null);
+  const [catalog, setCatalog] = useState<CapabilityCatalog | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -291,18 +285,18 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
   const [sending, setSending] = useState(false);
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [mcpSearch, setMcpSearch] = useState('');
+  const [restoring, setRestoring] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const focusChatRef = useRef(false);
 
   const loadHistory = useCallback(async () => {
-    if (!surfaceId) return;
+    if (!pageId) return;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const res = await fetch(`/api/chat?surface=${encodeURIComponent(surfaceId)}`);
+      const res = await fetch(`/api/chat?page=${encodeURIComponent(pageId)}`);
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.ok) {
         throw new Error(json?.error?.message ?? `加载对话失败 (${res.status})`);
@@ -314,33 +308,33 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
     } finally {
       setHistoryLoading(false);
     }
-  }, [surfaceId]);
+  }, [pageId]);
 
   const loadCatalog = useCallback(async () => {
-    if (!surfaceId) return;
+    if (!pageId) return;
     setCatalogLoading(true);
     setCatalogError(null);
     try {
-      const res = await fetch(`/api/mcp?surface=${encodeURIComponent(surfaceId)}`);
+      const res = await fetch(`/api/capabilities?page=${encodeURIComponent(pageId)}`);
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.ok) {
-        throw new Error(json?.error?.message ?? `加载 MCP 能力失败 (${res.status})`);
+        throw new Error(json?.error?.message ?? `加载能力列表失败 (${res.status})`);
       }
-      const payload = json as McpCatalogResponse;
-      setCatalog(payload);
-      setPlanner((current) => current ?? payload.planner);
+      setCatalog(json as CapabilityCatalog);
     } catch (error) {
-      setCatalogError(error instanceof Error ? error.message : '加载 MCP 能力失败');
+      setCatalogError(error instanceof Error ? error.message : '加载能力列表失败');
     } finally {
       setCatalogLoading(false);
     }
-  }, [surfaceId]);
+  }, [pageId]);
 
   useEffect(() => {
-    if (!open || !surfaceId) return;
-    void loadHistory();
-    void loadCatalog();
-  }, [open, surfaceId, loadHistory, loadCatalog]);
+    if (open && pageId) void loadHistory();
+  }, [open, pageId, loadHistory]);
+
+  useEffect(() => {
+    if (open && pageId) void loadCatalog();
+  }, [open, pageId, version, loadCatalog]);
 
   useEffect(() => {
     if (!open) return;
@@ -367,7 +361,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
 
   const sendMessage = useCallback(async () => {
     const content = draft.trim();
-    if (!content || sending || !surfaceId) return;
+    if (!content || sending || !pageId) return;
     setSending(true);
     setSendError(null);
     setPendingUser(content);
@@ -377,7 +371,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ surfaceId, message: content }),
+        body: JSON.stringify({ pageId, message: content }),
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.ok) {
@@ -387,7 +381,6 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
       setMessages((current) => [...current, payload.userMessage, payload.assistantMessage]);
       setPlanner(payload.planner ?? null);
       setPendingUser(null);
-      void loadCatalog();
     } catch (error) {
       setPendingUser(null);
       setSendError(error instanceof Error ? error.message : '发送失败，请重试');
@@ -395,7 +388,28 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
     } finally {
       setSending(false);
     }
-  }, [draft, sending, surfaceId, loadCatalog]);
+  }, [draft, sending, pageId]);
+
+  const restore = useCallback(
+    async (to: 'previous' | number) => {
+      setRestoring(true);
+      setCatalogError(null);
+      try {
+        const res = await fetch(`/api/pages/${encodeURIComponent(pageId)}/rollback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ to }),
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(json?.error?.message ?? '恢复失败');
+      } catch (error) {
+        setCatalogError(error instanceof Error ? error.message : '恢复失败');
+      } finally {
+        setRestoring(false);
+      }
+    },
+    [pageId],
+  );
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -413,75 +427,9 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
     ? planner.mode === 'llm'
       ? planner.model
       : planner.configured
-        ? '本地规划器（LLM 回退）'
-        : '本地规划器'
+        ? '内置规则（大模型不可用）'
+        : '内置规则'
     : '加载中…';
-
-  const resourceCount = catalog
-    ? catalog.dataSources.reduce((total, source) => total + source.resources.length, 0)
-    : 0;
-
-  const renderMcpResource = (resource: McpDataResource) => {
-    if (resource.path === '/@template/editable-texts') {
-      return (
-        <EditableTextsBlock
-          key={resource.uri}
-          resource={resource}
-          search={mcpSearch}
-          onSearchChange={setMcpSearch}
-          onPick={useSample}
-        />
-      );
-    }
-    return (
-      <details
-        key={resource.uri}
-        className="rounded-lg border border-border/70 bg-muted/15 open:bg-muted/25"
-      >
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-          <span className="min-w-0 flex-1">
-            <span className="font-medium">{resource.title}</span>
-            <span className="ml-1.5 font-mono text-[10px] break-all text-muted-foreground">
-              {resource.path}
-            </span>
-          </span>
-          <span className="shrink-0 rounded border bg-background/70 px-1.5 py-px font-mono text-[9px] text-muted-foreground">
-            {resource.valueType}
-          </span>
-          {resource.editable ? (
-            <span className="shrink-0 rounded-full border border-primary/30 bg-primary/10 px-1.5 py-px text-[9px] text-primary">
-              可编辑
-            </span>
-          ) : (
-            <span className="shrink-0 rounded-full border bg-background/70 px-1.5 py-px text-[9px] text-muted-foreground">
-              只读
-            </span>
-          )}
-        </summary>
-        <div className="border-t border-border/60 px-2 py-1.5">
-          <p className="font-mono text-[10px] break-all text-muted-foreground">{resource.uri}</p>
-          {resource.description ? (
-            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              {resource.description}
-            </p>
-          ) : null}
-          {resource.schemaNote ? (
-            <p className="mt-1 font-mono text-[10px] text-muted-foreground">
-              类型：{resource.schemaNote}
-            </p>
-          ) : null}
-          {resource.editableVia.length > 0 ? (
-            <p className="mt-1 text-[10px] text-muted-foreground">
-              可编辑工具：{resource.editableVia.join(' / ')}
-            </p>
-          ) : null}
-          <pre className="mt-1.5 max-h-32 overflow-auto rounded-md border border-border/50 bg-background/80 p-2 font-mono text-[10px] leading-relaxed break-all whitespace-pre-wrap">
-            {previewJson(resource.value)}
-          </pre>
-        </div>
-      </details>
-    );
-  };
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={false}>
@@ -500,17 +448,17 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
               </span>
               <div className="min-w-0">
                 <DialogPrimitive.Title className="text-sm leading-tight font-semibold">
-                  对话编辑页面
+                  管家对话
                 </DialogPrimitive.Title>
                 <p className="mt-1 truncate font-mono text-[10px] leading-none text-muted-foreground">
-                  {surfaceId || '—'} · {providerLabel}
+                  {pageId || '—'} · {providerLabel}
                 </p>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
-                aria-label="刷新对话与 MCP 数据"
+                aria-label="刷新"
                 title="刷新"
                 disabled={historyLoading || catalogLoading}
                 onClick={() => {
@@ -526,7 +474,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
               </button>
               <button
                 type="button"
-                aria-label="关闭对话编辑"
+                aria-label="关闭对话"
                 onClick={() => onOpenChange(false)}
                 className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
               >
@@ -537,7 +485,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
 
           <div
             role="tablist"
-            aria-label="对话编辑面板"
+            aria-label="对话面板"
             className="flex shrink-0 items-center gap-1 border-b px-3 py-2"
           >
             <button
@@ -565,6 +513,23 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
             <button
               type="button"
               role="tab"
+              id="a2ui-chat-tab-versions"
+              aria-selected={tab === 'versions'}
+              aria-controls="a2ui-chat-panel-versions"
+              onClick={() => setTab('versions')}
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50',
+                tab === 'versions'
+                  ? 'border-border/70 bg-accent text-accent-foreground shadow-xs'
+                  : 'border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+              )}
+            >
+              <History aria-hidden="true" className="size-3.5" />
+              版本
+            </button>
+            <button
+              type="button"
+              role="tab"
               id="a2ui-chat-tab-mcp"
               aria-selected={tab === 'mcp'}
               aria-controls="a2ui-chat-panel-mcp"
@@ -577,7 +542,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
               )}
             >
               <Database aria-hidden="true" className="size-3.5" />
-              MCP 数据与能力
+              能力
               {catalog ? (
                 <span className="rounded-full bg-background/70 px-1.5 py-px font-mono text-[9px] text-muted-foreground">
                   {catalog.tools.length}
@@ -627,18 +592,13 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                   <div className="flex flex-col gap-3 rounded-xl border border-dashed bg-muted/20 p-3">
                     <div className="flex items-center gap-1.5 text-xs font-medium">
                       <Sparkles aria-hidden="true" className="size-3.5 text-primary" />
-                      用自然语言实时修改当前页面
+                      我能处理事务，也能修改这个页面
                     </div>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      描述你想改的文案、主题、区块顺序或待办；修改会写入 SQLite，并通过 SSE
-                      立即重新渲染页面。对话代理会把 MCP 工具暴露给 LLM，模型通过 MCP
-                      tools/call 实时修改页面；未配置 LLM 时使用内置本地规划器。
-                    </p>
                     <div className="flex flex-col gap-1.5">
                       <span className="font-mono text-[10px] tracking-widest text-muted-foreground uppercase">
                         试试这些指令
                       </span>
-                      {SUGGESTIONS.map((prompt) => (
+                      {(catalog?.suggestions ?? []).concat('把标题改成「今天」', '撤销').map((prompt) => (
                         <button
                           key={prompt}
                           type="button"
@@ -671,8 +631,8 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                   >
                     <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
                     {planner?.mode === 'llm'
-                      ? 'LLM 正在通过 MCP 工具生成并实时应用修改…'
-                      : '正在规划并应用修改…'}
+                      ? '正在思考和处理…'
+                      : '正在处理…'}
                   </div>
                 ) : null}
                 {sendError ? (
@@ -690,8 +650,8 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                 <div className="flex items-end gap-1 rounded-xl border bg-background p-1 shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/30">
                   <textarea
                     ref={textareaRef}
-                    aria-label="输入页面修改指令"
-                    placeholder="例如：把主标题改成「把想法装进数据库」"
+                    aria-label="输入消息"
+                    placeholder="想做什么？"
                     rows={2}
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
@@ -701,7 +661,7 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                   />
                   <button
                     type="submit"
-                    aria-label="发送修改指令"
+                    aria-label="发送"
                     disabled={sending || !draft.trim()}
                     className={cn(buttonVariants({ size: 'icon', variant: 'default' }), 'size-9 shrink-0 rounded-lg')}
                   >
@@ -714,17 +674,14 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                   <span aria-hidden="true">·</span>
                   <kbd className="rounded border bg-muted/40 px-1 font-mono">Shift+Enter</kbd>
                   换行
-                  <span aria-hidden="true">·</span>
-                  修改经 SSE 实时渲染
                 </p>
               </form>
             </div>
           ) : (
             <div
-              id="a2ui-chat-panel-mcp"
+              id={`a2ui-chat-panel-${tab}`}
               role="tabpanel"
-              aria-labelledby="a2ui-chat-tab-mcp"
-              aria-label="MCP 能力列表"
+              aria-labelledby={`a2ui-chat-tab-${tab}`}
               className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3"
             >
               {catalogError ? (
@@ -732,89 +689,51 @@ export function ChatPanel({ open, onOpenChange, surfaceId }: ChatPanelProps) {
                   role="alert"
                   className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
                 >
-                  <span>加载失败：{catalogError}</span>
+                  <span>{catalogError}</span>
                   <button
                     type="button"
                     onClick={() => void loadCatalog()}
                     className="shrink-0 underline underline-offset-2"
                   >
-                    重试
+                    刷新
                   </button>
                 </div>
               ) : null}
-              {catalogLoading && !catalog ? (
+              {!catalog ? (
                 <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
                   <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                  正在读取 MCP 数据与能力…
+                  正在加载…
                 </div>
-              ) : null}
-              {catalog ? (
+              ) : tab === 'versions' ? (
                 <>
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border bg-muted/25 p-2.5 text-[11px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1 font-mono text-foreground">
-                      <Database aria-hidden="true" className="size-3" />
-                      {catalog.server.name}
-                    </span>
-                    <span className="rounded-full border bg-background/70 px-2 py-0.5 font-mono text-[10px]">
-                      MCP {catalog.server.protocolVersion}
-                    </span>
-                    <span className="rounded-full border bg-background/70 px-2 py-0.5 font-mono text-[10px]">
-                      POST {catalog.server.rpcEndpoint}
-                    </span>
-                    <span className="ml-auto font-mono text-[10px]">
-                      rev {catalog.surface.revision} · seq #{catalog.surface.seq}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-muted-foreground">每次修改都会留下一个版本。</p>
+                    <button
+                      type="button"
+                      disabled={restoring}
+                      onClick={() => void restore('previous')}
+                      className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'shrink-0')}
+                    >
+                      撤销上次修改
+                    </button>
                   </div>
-
-                  <section aria-label="MCP 数据资源" className="flex flex-col gap-2">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <h3 className="flex items-center gap-1.5 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
-                        <Database aria-hidden="true" className="size-3.5" />
-                        MCP 数据（{resourceCount}）
-                      </h3>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {catalog.editableTexts.length} 个可编辑文案
-                      </span>
-                    </div>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      这些是当前页面模板与数据模型中的可用数据源，展开可查看 JSON Schema
-                      提示与实时值；外部 MCP 客户端可用 resources/list 与 resources/read 读取同一份数据。
-                    </p>
-                    {catalog.dataSources.map((source) => (
-                      <div key={source.id} className="rounded-xl border bg-card p-2.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold">{source.title}</p>
-                            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-                              {source.description}
-                            </p>
-                          </div>
-                          <span className="shrink-0 rounded-full border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                            {source.resources.length}
-                          </span>
-                        </div>
-                        <div className="mt-2 flex flex-col gap-1.5">
-                          {source.resources.map((resource) => renderMcpResource(resource))}
-                        </div>
-                      </div>
-                    ))}
-                  </section>
-
-                  <section aria-label="MCP 工具能力" className="mt-1 flex flex-col gap-2">
-                    <h3 className="flex items-center gap-1.5 font-mono text-[11px] font-medium tracking-widest text-muted-foreground uppercase">
-                      <Wrench aria-hidden="true" className="size-3.5" />
-                      MCP 工具能力（{catalog.tools.length}）
-                    </h3>
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      对话代理通过 function calling 把 MCP tools/list 暴露给 LLM；模型每次调用
-                      MCP tools/call 都会立即写入 SQLite 并经 SSE 渲染页面。点击「填入示例」可把示例指令放进对话框再修改或发送。
-                    </p>
+                  <VersionList versions={catalog.versions} busy={restoring} onRestore={(to) => void restore(to)} />
+                </>
+              ) : (
+                <>
+                  {catalog.locked ? (
+                    <p className="text-xs text-muted-foreground">这个页面已锁定，管家不能修改。</p>
+                  ) : (
+                    <EditableTextsBlock texts={catalog.editableTexts} onPick={useSample} />
+                  )}
+                  <section aria-label="工具" className="flex flex-col gap-2">
+                    <p className="text-xs font-medium">管家可以使用的工具（{catalog.tools.length}）</p>
                     {catalog.tools.map((tool) => (
-                      <ToolCard key={tool.name} tool={tool} onPick={() => useSample(tool.samplePrompt)} />
+                      <ToolCard key={tool.name} tool={tool} onPick={() => useSample(tool.example ?? '')} />
                     ))}
                   </section>
                 </>
-              ) : null}
+              )}
             </div>
           )}
         </DialogPrimitive.Content>
