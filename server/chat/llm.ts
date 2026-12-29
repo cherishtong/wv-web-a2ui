@@ -49,7 +49,6 @@ export function getPlannerInfo(): ChatProviderInfo {
       mode: 'llm',
       configured: true,
       model: config.model,
-      baseUrl: config.baseUrl,
     };
   }
   return {
@@ -68,8 +67,7 @@ export interface ChatCompletionRequest {
 
 /**
  * POST `<base>/chat/completions` and return the parsed payload. The HTTP
- * client only speaks the OpenAI protocol; tool execution lives in the MCP
- * bridge used by the planner.
+ * client only speaks the OpenAI protocol; tool execution lives in `agent.ts`.
  */
 export async function requestChatCompletion(
   input: ChatCompletionRequest,

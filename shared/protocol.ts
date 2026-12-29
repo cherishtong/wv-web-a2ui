@@ -1,45 +1,74 @@
+import type { PageDocument } from './page';
+
 export type A2uiWireMessage = Record<string, any>;
 
-export interface SurfaceSnapshot {
-  surfaceId: string;
-  catalogId: string;
+/** The published version of a page. */
+export interface PageSnapshot {
+  pageId: string;
+  pluginId: string;
+  versionId: string;
   version: number;
-  revision: number;
-  seq: number;
-  components: A2uiWireMessage[];
-  data: Record<string, unknown>;
+  document: PageDocument;
 }
 
-export interface ServerEnvelope {
-  seq: number;
-  revision: number;
-  causedBy?: string;
-  messages?: A2uiWireMessage[];
-  snapshot?: SurfaceSnapshot;
+export interface PageResponse {
+  ok: true;
+  page: PageSnapshot;
+  data: PageData;
 }
+
+/** Values by data path. A path that failed to load is listed in `errors` instead. */
+export interface PageData {
+  values: Record<string, unknown>;
+  errors: Record<string, string>;
+}
+
+export interface LoginResponse {
+  ok: true;
+}
+
+export interface NavPage {
+  id: string;
+  route: string;
+  title: string;
+  /** Sidebar heading, usually the plugin's navGroup. */
+  group: string;
+  icon?: string;
+  pluginId: string;
+}
+
+export interface Manifest {
+  ok: true;
+  pages: NavPage[];
+}
+
+/** SSE only says what changed; clients fetch the new state themselves. */
+export type ServerEvent =
+  | { type: 'page.published'; pageId: string; versionId: string; version: number }
+  | { type: 'data.invalidated'; tools: string[]; causedBy?: string }
+  | { type: 'manifest.changed' };
 
 export interface ActionRequest {
   actionId: string;
-  surfaceId: string;
+  pageId: string;
   name: string;
   context: Record<string, unknown>;
-  baseRevision: number;
-  clientTime: number;
 }
 
 export type ActionResponse =
-  | { ok: true; actionId: string; revision: number; seq: number }
-  | {
-      ok: false;
-      actionId?: string;
-      error: { code: string; message: string };
-      snapshot?: SurfaceSnapshot;
-    };
+  | { ok: true; actionId: string; result?: unknown }
+  | { ok: false; actionId?: string; error: { code: string; message: string } };
 
-export interface ActionCatalogEntry {
-  action_name: string;
-  tool_name: string | null;
-  arg_map: Record<string, string>;
-  optimistic_key: string | null;
-  refresh: string[];
+export interface PageVersionInfo {
+  id: string;
+  version: number;
+  source: 'plugin' | 'user' | 'agent';
+  note: string;
+  createdAt: string;
+  current: boolean;
+}
+
+export interface ApiErrorBody {
+  ok: false;
+  error: { code: string; message: string };
 }

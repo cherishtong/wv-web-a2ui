@@ -6,6 +6,7 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function uid(prefix = ''): string {
-  const id = crypto.randomUUID();
+  // Not crypto.randomUUID: browsers withhold it on plain-http addresses such as a LAN IP.
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   return prefix ? `${prefix}_${id}` : id;
 }

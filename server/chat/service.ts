@@ -1,186 +1,136 @@
-/**
- * Chat orchestration: persist messages, build surface context, let the LLM
- * agent call MCP tools (or fall back to the deterministic local planner) and
- * return the canonical assistant message.
- *
- * In LLM mode every MCP `tools/call` applies its operation immediately to
- * SQLite and broadcasts SSE, so the page rerenders while the agent is still
- * running. If the first LLM request fails, operations are planned locally and
- * applied in one batch; any partial agent work is reported as interrupted.
- */
+/** Chat orchestration: LLM agent when configured, rule-based planner otherwise or when the LLM is unreachable. */
+import { randomUUID } from 'node:crypto';
 import type {
-  AppliedOperation,
-  ApiErrorBody,
+  CapabilityCatalog,
   ChatHistoryResponse,
-  ChatOperation,
-  ChatProviderInfo,
+  ChatMessageMeta,
+  ChatMessageRecord,
   ChatSendResponse,
   ChatToolCallRecord,
 } from '../../shared/chat';
-import type { SurfaceHub } from '../runtime/hub';
-import { buildMcpCatalog } from '../mcp/registry';
+import type { ApiErrorBody, PageSnapshot } from '../../shared/protocol';
+import { ChatMessage } from '../core/entities';
+import type { Kernel } from '../core/kernel';
+import { runAgent, type AgentResult } from './agent';
 import { getPlannerInfo } from './llm';
-import { planLocalEdit, runLlmAgent } from './planner';
+import { planLocally } from './planner';
+import { editableTexts } from './texts';
 
 const MAX_MESSAGE_LENGTH = 4000;
 
-interface EditOutcome {
-  reply: string;
-  operations: ChatOperation[];
-  applied: AppliedOperation[];
-  errors: string[];
-  revision: number;
-  seq: number;
-  changed: boolean;
-  toolCalls?: ChatToolCallRecord[];
-}
-
 export class ChatService {
-  constructor(private readonly hub: SurfaceHub) {}
+  private lastTime = 0;
 
-  getHistory(surfaceId: string): ChatHistoryResponse | undefined {
-    if (!this.hub.getSurfaceContext(surfaceId)) return undefined;
+  constructor(private readonly kernel: Kernel) {}
+
+  async history(pageId: string): Promise<ChatHistoryResponse> {
+    return { ok: true, pageId, messages: await this.messages(pageId), planner: getPlannerInfo() };
+  }
+
+  async clear(pageId: string): Promise<void> {
+    await this.kernel.db.em().nativeDelete(ChatMessage, { pageId });
+  }
+
+  async catalog(page: PageSnapshot): Promise<CapabilityCatalog> {
     return {
       ok: true,
-      surfaceId,
-      messages: this.hub.getChatMessages(surfaceId),
-      planner: getPlannerInfo(),
+      pageId: page.pageId,
+      version: page.version,
+      locked: Boolean(page.document.locked),
+      suggestions: this.kernel.activePlugins().flatMap((plugin) => plugin.suggestions ?? []).slice(0, 5),
+      dataSources: Object.entries(page.document.data).map(([path, source]) => ({ path, tool: source.tool })),
+      tools: this.kernel.gateway.tools({ agentOnly: true }),
+      editableTexts: page.document.locked ? [] : editableTexts(page.document),
+      versions: await this.kernel.pages.versions(this.kernel.db.em(), page.pageId),
     };
   }
 
-  clearHistory(surfaceId: string): boolean {
-    if (!this.hub.getSurfaceContext(surfaceId)) return false;
-    this.hub.clearChatMessages(surfaceId);
-    return true;
+  private async messages(pageId: string): Promise<ChatMessageRecord[]> {
+    const rows = await this.kernel.db.em().find(ChatMessage, { pageId }, {
+      orderBy: { createdAt: 'desc' },
+      limit: 200,
+    });
+    return rows.reverse().map((row) => ({
+      id: row.id,
+      role: row.role,
+      content: row.content,
+      createdAt: row.createdAt.toISOString(),
+      ...(row.meta ? { meta: row.meta } : {}),
+    }));
   }
 
-  private applyLocalPlan(
-    surfaceId: string,
-    message: string,
-    catalog: ReturnType<typeof buildMcpCatalog>,
-  ): EditOutcome {
-    const plan = planLocalEdit(message, catalog!);
-    const apply = this.hub.applyChatOperations(surfaceId, plan.operations, 'chat');
-    const errors = [...(plan.validationErrors ?? []), ...apply.errors];
-    let reply = plan.reply;
-    if (errors.length > 0) {
-      if (apply.applied.length > 0) {
-        reply = `${reply}\n\n部分操作未执行：${errors.join('；')}`;
-      } else if (plan.operations.length > 0) {
-        reply = `${reply}\n\n未执行：${errors.join('；')}`;
-      }
-    }
-    return {
-      reply,
-      operations: plan.operations,
-      applied: apply.applied,
-      errors,
-      revision: apply.revision,
-      seq: apply.seq,
-      changed: apply.changed,
-    };
+  private async append(
+    pageId: string,
+    role: ChatMessageRecord['role'],
+    content: string,
+    meta?: ChatMessageMeta,
+  ): Promise<ChatMessageRecord> {
+    const id = randomUUID();
+    // Messages are ordered by time, so two in the same millisecond must not tie.
+    this.lastTime = Math.max(Date.now(), this.lastTime + 1);
+    const createdAt = new Date(this.lastTime);
+    await this.kernel.db.em().insert(ChatMessage, { id, pageId, role, content, meta: meta ?? null, createdAt });
+    return { id, role, content, createdAt: createdAt.toISOString(), ...(meta ? { meta } : {}) };
   }
 
-  async sendMessage(
-    surfaceId: string,
-    rawMessage: unknown,
-  ): Promise<{ status: number; body: ChatSendResponse | ApiErrorBody }> {
-    const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
-    if (!message) {
-      return {
-        status: 400,
-        body: { ok: false, error: { code: 'VALIDATION', message: '请输入页面修改指令' } },
-      };
+  async send(page: PageSnapshot, raw: unknown): Promise<{ status: number; body: ChatSendResponse | ApiErrorBody }> {
+    const message = typeof raw === 'string' ? raw.trim() : '';
+    if (!message || message.length > MAX_MESSAGE_LENGTH) {
+      const text = message ? `消息不能超过 ${MAX_MESSAGE_LENGTH} 个字符` : '请输入内容';
+      return { status: 422, body: { ok: false, error: { code: 'VALIDATION', message: text } } };
     }
-    if (message.length > MAX_MESSAGE_LENGTH) {
-      return {
-        status: 422,
-        body: {
-          ok: false,
-          error: { code: 'VALIDATION', message: `指令不能超过 ${MAX_MESSAGE_LENGTH} 个字符` },
-        },
-      };
-    }
-    if (!this.hub.getSurfaceContext(surfaceId)) {
-      return {
-        status: 404,
-        body: { ok: false, error: { code: 'NOT_FOUND', message: '页面不存在或已被删除' } },
-      };
-    }
+    const { pageId } = page;
+    const history = await this.messages(pageId);
+    const userMessage = await this.append(pageId, 'user', message);
 
-    const userMessage = this.hub.appendChatMessage(surfaceId, 'user', message);
-    const catalog = buildMcpCatalog(this.hub, surfaceId)!;
-    const configuredPlanner = getPlannerInfo();
-
-    let planner: ChatProviderInfo = configuredPlanner;
+    let planner = getPlannerInfo();
+    let result: AgentResult;
     let fallbackReason: string | undefined;
-    let outcome: EditOutcome;
-
-    if (configuredPlanner.mode === 'llm') {
+    if (planner.mode === 'llm') {
       try {
-        const priorHistory = this.hub
-          .getChatMessages(surfaceId)
-          .filter((item) => item.id !== userMessage.id);
-        const result = await runLlmAgent({
-          hub: this.hub,
-          surfaceId,
-          message,
-          catalog,
-          history: priorHistory,
-        });
-        outcome = result;
-        if (result.interrupted) fallbackReason = result.interrupted;
+        result = await runAgent({ gateway: this.kernel.gateway, page, message, history });
+        fallbackReason = result.interrupted;
       } catch (error) {
-        fallbackReason = error instanceof Error ? error.message : String(error);
-        planner = {
-          mode: 'local',
-          configured: true,
-          model: 'local-rule-planner',
-          ...(configuredPlanner.baseUrl ? { baseUrl: configuredPlanner.baseUrl } : {}),
-        };
-        outcome = this.applyLocalPlan(surfaceId, message, catalog);
+        fallbackReason = (error as Error).message;
+        planner = { mode: 'local', configured: true, model: 'local-rule-planner' };
+        result = await this.runLocally(page, message);
       }
     } else {
-      outcome = this.applyLocalPlan(surfaceId, message, catalog);
+      result = await this.runLocally(page, message);
     }
 
-    const meta = {
+    const assistantMessage = await this.append(pageId, 'assistant', result.reply, {
       planner,
-      operations: outcome.operations,
-      applied: outcome.applied,
-      errors: outcome.errors,
-      revision: outcome.revision,
-      seq: outcome.seq,
+      ...(result.toolCalls.length > 0 ? { toolCalls: result.toolCalls } : {}),
       ...(fallbackReason ? { fallbackReason } : {}),
-      ...(outcome.toolCalls && outcome.toolCalls.length > 0
-        ? { toolCalls: outcome.toolCalls }
-        : {}),
-    };
-    const assistantMessage = this.hub.appendChatMessage(
-      surfaceId,
-      'assistant',
-      outcome.reply,
-      meta,
-    );
+    });
+    return { status: 200, body: { ok: true, pageId, userMessage, assistantMessage, planner } };
+  }
 
+  private async runLocally(page: PageSnapshot, message: string): Promise<AgentResult> {
+    const { gateway } = this.kernel;
+    const plan = await planLocally(message, page, this.kernel.activePlugins(), async (tool) => {
+      const outcome = await gateway.call(tool, {}, { agent: true });
+      return outcome.ok ? outcome.result : undefined;
+    });
+    if ('reply' in plan) return { reply: plan.reply, toolCalls: [] };
+    const toolCalls: ChatToolCallRecord[] = [];
+    for (const call of plan.calls) {
+      const outcome = await gateway.call(call.tool, call.args, { agent: true });
+      toolCalls.push({
+        name: call.tool,
+        arguments: call.args,
+        ok: outcome.ok,
+        ...(outcome.ok ? { summary: outcome.summary } : { error: outcome.message }),
+      });
+    }
+    const done = toolCalls.filter((call) => call.ok).map((call) => call.summary);
+    const failed = toolCalls.filter((call) => !call.ok).map((call) => call.error);
     return {
-      status: 200,
-      body: {
-        ok: true,
-        surfaceId,
-        userMessage,
-        assistantMessage,
-        applied: outcome.applied,
-        errors: outcome.errors,
-        revision: outcome.revision,
-        seq: outcome.seq,
-        changed: outcome.changed,
-        planner,
-        ...(fallbackReason ? { fallbackReason } : {}),
-        ...(outcome.toolCalls && outcome.toolCalls.length > 0
-          ? { toolCalls: outcome.toolCalls }
-          : {}),
-      },
+      reply: [done.length > 0 ? `${done.join('；')}。` : '', failed.length > 0 ? `未完成：${failed.join('；')}` : '']
+        .filter(Boolean)
+        .join('\n'),
+      toolCalls,
     };
   }
 }

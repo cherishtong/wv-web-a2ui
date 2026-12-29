@@ -1,24 +1,22 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import {
-  ArrowUp,
-  Blocks,
-  Boxes,
   Bug,
-  ChartLine,
-  Code2,
   Command,
   CornerDownLeft,
-  Github,
-  ListTodo,
+  File,
+  Hash,
   MessageSquare,
   Moon,
-  Palette,
   Search,
   Sun,
   X,
   type LucideIcon,
 } from 'lucide-react';
+import type { PageDocument } from '@shared/page';
+import type { NavPage } from '@shared/protocol';
+import { navigate } from '@/a2ui/client';
+import { iconMap } from '@/catalog/icons';
 import { cn } from '@/lib/utils';
 import { useTheme } from './theme-provider';
 
@@ -27,11 +25,13 @@ export interface CommandPaletteProps {
   onOpenChange: (open: boolean) => void;
   onOpenDebugger: () => void;
   onOpenChat: () => void;
+  pages: NavPage[];
+  anchors: NonNullable<PageDocument['anchors']>;
 }
 
 interface PaletteItem {
   id: string;
-  group: '导航' | '外观' | '操作';
+  group: '页面' | '本页' | '外观' | '操作';
   label: string;
   hint: string;
   keywords: string;
@@ -58,17 +58,6 @@ function scrollToHash(hash: string) {
   }
 }
 
-function scrollToA2uiId(id: string) {
-  const el = document.querySelector(`[data-a2ui-id="${id}"]`);
-  if (el) {
-    try {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } catch {
-      el.scrollIntoView();
-    }
-  }
-}
-
 function PaletteKbd({ children }: { children: React.ReactNode }) {
   return (
     <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border bg-background px-1.5 font-mono text-[10px] font-medium text-muted-foreground shadow-xs">
@@ -82,6 +71,8 @@ export function CommandPalette({
   onOpenChange,
   onOpenDebugger,
   onOpenChat,
+  pages,
+  anchors,
 }: CommandPaletteProps) {
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = React.useState('');
@@ -93,69 +84,24 @@ export function CommandPalette({
     const nextHint = resolvedTheme === 'dark' ? '当前：深色 · 经典 shadcn 暗色令牌' : '当前：浅色 · 干净的单色界面';
     const nextIcon = resolvedTheme === 'dark' ? Sun : Moon;
     return [
-      {
-        id: 'components',
-        group: '导航',
-        label: '组件目录',
-        hint: '按钮、表单、标签页、提示与折叠面板',
-        keywords: 'components bento button input switch select tabs accordion alert',
-        icon: Blocks,
-        run: () => scrollToHash('#components'),
-      },
-      {
-        id: 'blocks',
-        group: '导航',
-        label: '区块模板',
-        hint: '登录、定价与系统状态',
-        keywords: 'blocks login pricing status auth',
-        icon: Boxes,
-        run: () => scrollToHash('#blocks'),
-      },
-      {
-        id: 'charts',
-        group: '导航',
-        label: '数据图表',
-        hint: '面积图、柱状图、环形图与迷你趋势图',
-        keywords: 'charts area bar donut sparkline svg',
-        icon: ChartLine,
-        run: () => scrollToHash('#charts'),
-      },
-      {
-        id: 'themes',
-        group: '导航',
-        label: '主题工坊',
-        hint: '实时调整基础色、强调色与圆角',
-        keywords: 'themes theme studio accent radius color oklch',
-        icon: Palette,
-        run: () => scrollToHash('#themes'),
-      },
-      {
-        id: 'protocol',
-        group: '导航',
-        label: '协议与源码',
-        hint: 'A2UI v1.0 模板、动作意图与 SSE 同步',
-        keywords: 'protocol source code template action stream sse',
-        icon: Code2,
-        run: () => scrollToHash('#protocol'),
-      },
-      {
-        id: 'todos',
-        group: '导航',
-        label: '实时待办面板',
-        hint: '在仪表盘中添加、勾选与删除待办',
-        keywords: 'todo todos live dashboard sqlite',
-        icon: ListTodo,
-        run: () => scrollToA2uiId('dash_todo_card'),
-      },
-      {
-        id: 'top',
-        group: '导航',
-        label: '回到顶部',
-        hint: '返回首屏与英雄区',
-        keywords: 'top home hero scroll',
-        icon: ArrowUp,
-        run: () => window.scrollTo({ top: 0, behavior: 'smooth' }),
-      },
+      ...pages.map((page) => ({
+        id: `page-${page.id}`,
+        group: '页面' as const,
+        label: page.title,
+        hint: page.route,
+        keywords: page.id,
+        icon: iconMap[page.icon ?? ''] ?? File,
+        run: () => void navigate(page.route),
+      })),
+      ...anchors.map((anchor) => ({
+        id: `anchor-${anchor.hash}`,
+        group: '本页' as const,
+        label: anchor.label,
+        hint: anchor.hint ?? '',
+        keywords: anchor.hash,
+        icon: Hash,
+        run: () => scrollToHash(anchor.hash),
+      })),
       {
         id: 'theme',
         group: '外观',
@@ -168,8 +114,8 @@ export function CommandPalette({
       {
         id: 'chat',
         group: '操作',
-        label: '对话编辑页面',
-        hint: '用自然语言实时修改页面，并查看 MCP 数据与能力',
+        label: '打开管家对话',
+        hint: '处理事务，或修改当前页面',
         keywords: 'chat ai llm mcp edit prompt 对话 修改 页面 助手',
         icon: MessageSquare,
         run: onOpenChat,
@@ -183,18 +129,8 @@ export function CommandPalette({
         icon: Bug,
         run: onOpenDebugger,
       },
-      {
-        id: 'github',
-        group: '操作',
-        label: '查看 GitHub 仓库',
-        hint: 'cherishtong/wv-web-a2ui',
-        keywords: 'github repo source external',
-        icon: Github,
-        run: () =>
-          window.open('https://github.com/cherishtong/wv-web-a2ui', '_blank', 'noopener,noreferrer'),
-      },
     ];
-  }, [onOpenChat, onOpenDebugger, resolvedTheme, setTheme]);
+  }, [anchors, onOpenChat, onOpenDebugger, pages, resolvedTheme, setTheme]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -282,7 +218,7 @@ export function CommandPalette({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={onInputKeyDown}
-              placeholder="搜索区块、组件与操作…"
+              placeholder="搜索页面与操作…"
               className="h-12 w-full min-w-0 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             />
             <span className="hidden items-center gap-0.5 sm:inline-flex">
@@ -315,7 +251,7 @@ export function CommandPalette({
                 </div>
                 <p className="text-sm font-medium">没有找到匹配项</p>
                 <p className="text-xs text-muted-foreground">
-                  试试搜索「组件」「主题」或「调试器」。
+                  试试搜索「待办」「主题」或「调试器」。
                 </p>
               </div>
             ) : (

@@ -44,6 +44,7 @@ const statusMeta: Record<
   connected: { label: '实时同步', dot: 'bg-emerald-500' },
   reconnecting: { label: '重连中', dot: 'bg-amber-500', pulse: true },
   error: { label: '连接失败', dot: 'bg-destructive', text: 'text-destructive' },
+  missing: { label: '页面不存在', dot: 'bg-destructive', text: 'text-destructive' },
 };
 
 /** Immutable deep clone on every data-model notification so diffs are reliable. */
@@ -253,7 +254,7 @@ export function A2uiDebugger({
                     A2UI 调试器
                   </Dialog.Title>
                   <p className="mt-1 truncate font-mono text-[10px] leading-none text-muted-foreground">
-                    {rt.surfaceId || '—'} · catalog {rt.catalogId || '—'}
+                    {rt.surfaceId || '—'} · {rt.route}
                   </p>
                 </div>
               </div>
@@ -293,11 +294,11 @@ export function A2uiDebugger({
                 />
                 <span className="truncate">{meta.label}</span>
               </StatBox>
-              <StatBox label="revision">
-                <span className="font-mono tabular-nums">{rt.revision}</span>
+              <StatBox label="版本">
+                <span className="font-mono tabular-nums">{rt.page?.version ?? '—'}</span>
               </StatBox>
-              <StatBox label="seq">
-                <span className="font-mono tabular-nums">#{rt.lastSeq}</span>
+              <StatBox label="待确认">
+                <span className="font-mono tabular-nums">{pending.length}</span>
               </StatBox>
               <StatBox label="组件">
                 <span className="font-mono tabular-nums">{componentCount}</span>

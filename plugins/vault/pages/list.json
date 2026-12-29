@@ -1,0 +1,308 @@
+{
+  "id": "vault.list",
+  "route": "/vault",
+  "title": "密码库",
+  "icon": "key-round",
+  "locked": true,
+  "data": {},
+  "actions": {
+    "init": {
+      "tool": "vault__init"
+    },
+    "ping": {
+      "tool": "vault__ping"
+    },
+    "entries": {
+      "tool": "vault__entries"
+    },
+    "save": {
+      "tool": "vault__save"
+    },
+    "remove": {
+      "tool": "vault__remove"
+    },
+    "params": {
+      "tool": "vault__params"
+    },
+    "kdf": {
+      "tool": "vault__kdf"
+    }
+  },
+  "state": {
+    "entries": []
+  },
+  "components": [
+    {
+      "id": "root",
+      "component": "Column",
+      "gap": 6,
+      "className": "mx-auto w-full max-w-4xl px-4 py-10 sm:px-6",
+      "children": [
+        "heading",
+        "v_setup",
+        "v_unlock",
+        "v_body"
+      ]
+    },
+    {
+      "id": "heading",
+      "component": "Column",
+      "gap": 1,
+      "children": [
+        "title"
+      ]
+    },
+    {
+      "id": "title",
+      "component": "Text",
+      "text": "密码库",
+      "variant": "h1",
+      "className": "text-2xl font-semibold tracking-tight"
+    },
+    {
+      "id": "v_setup",
+      "component": "Vault",
+      "kind": "setup"
+    },
+    {
+      "id": "v_unlock",
+      "component": "Vault",
+      "kind": "unlock"
+    },
+    {
+      "id": "v_body",
+      "component": "Vault",
+      "kind": "unlocked",
+      "children": [
+        "top",
+        "v_categories",
+        "form",
+        "list"
+      ]
+    },
+    {
+      "id": "top",
+      "component": "Row",
+      "gap": 2,
+      "align": "center",
+      "wrap": true,
+      "className": "w-full",
+      "children": [
+        "v_search",
+        "v_status",
+        "v_new",
+        "v_lock",
+        "v_meta"
+      ]
+    },
+    {
+      "id": "v_search",
+      "component": "Vault",
+      "kind": "search"
+    },
+    {
+      "id": "v_status",
+      "component": "Vault",
+      "kind": "status"
+    },
+    {
+      "id": "v_new",
+      "component": "Vault",
+      "kind": "new"
+    },
+    {
+      "id": "v_lock",
+      "component": "Vault",
+      "kind": "lock"
+    },
+    {
+      "id": "v_meta",
+      "component": "Vault",
+      "kind": "meta"
+    },
+    {
+      "id": "v_categories",
+      "component": "Vault",
+      "kind": "categories"
+    },
+    {
+      "id": "form",
+      "component": "SecretForm"
+    },
+    {
+      "id": "list",
+      "component": "List",
+      "className": "flex flex-col gap-2",
+      "children": {
+        "componentId": "row",
+        "path": "/entries"
+      },
+      "empty": "empty"
+    },
+    {
+      "id": "row",
+      "component": "Row",
+      "gap": 3,
+      "align": "start",
+      "className": "group rounded-xl border bg-card px-3 py-3",
+      "children": [
+        "row_info",
+        "row_copy"
+      ]
+    },
+    {
+      "id": "row_info",
+      "component": "Column",
+      "gap": 1,
+      "className": "min-w-0 flex-1",
+      "children": [
+        "row_head",
+        "row_secret"
+      ]
+    },
+    {
+      "id": "row_head",
+      "component": "Row",
+      "gap": 2,
+      "align": "center",
+      "wrap": true,
+      "children": [
+        "row_title",
+        "row_category",
+        "v_url"
+      ]
+    },
+    {
+      "id": "row_title",
+      "component": "MetaText",
+      "value": {
+        "@path": "title"
+      },
+      "className": "text-sm font-medium"
+    },
+    {
+      "id": "row_category",
+      "component": "MetaText",
+      "value": {
+        "@path": "category"
+      },
+      "className": "rounded-full border px-1.5 py-px text-[10px] text-muted-foreground"
+    },
+    {
+      "id": "v_url",
+      "component": "MetaText",
+      "value": {
+        "@path": "url"
+      },
+      "className": "text-xs text-muted-foreground"
+    },
+    {
+      "id": "row_secret",
+      "component": "Row",
+      "gap": 2,
+      "align": "center",
+      "wrap": true,
+      "children": [
+        "row_account",
+        "row_password",
+        "row_note"
+      ]
+    },
+    {
+      "id": "row_account",
+      "component": "SecretText",
+      "name": "账号",
+      "masked": false,
+      "eye": false,
+      "className": "text-xs",
+      "rowId": {
+        "@path": "id"
+      },
+      "field": "account"
+    },
+    {
+      "id": "row_password",
+      "component": "SecretText",
+      "name": "密码",
+      "masked": true,
+      "eye": true,
+      "className": "text-xs",
+      "rowId": {
+        "@path": "id"
+      },
+      "field": "password"
+    },
+    {
+      "id": "row_note",
+      "component": "SecretText",
+      "name": "备注",
+      "masked": false,
+      "eye": false,
+      "className": "text-xs",
+      "rowId": {
+        "@path": "id"
+      },
+      "field": "note"
+    },
+    {
+      "id": "row_copy",
+      "component": "Row",
+      "gap": 1,
+      "align": "center",
+      "className": "shrink-0",
+      "children": [
+        "v_copy_account",
+        "v_copy_password",
+        "v_edit",
+        "v_remove"
+      ]
+    },
+    {
+      "id": "v_copy_account",
+      "component": "Vault",
+      "kind": "copy",
+      "field": "account",
+      "rowId": {
+        "@path": "id"
+      }
+    },
+    {
+      "id": "v_copy_password",
+      "component": "Vault",
+      "kind": "copy",
+      "field": "password",
+      "rowId": {
+        "@path": "id"
+      }
+    },
+    {
+      "id": "v_edit",
+      "component": "Vault",
+      "kind": "edit",
+      "rowId": {
+        "@path": "id"
+      }
+    },
+    {
+      "id": "v_remove",
+      "component": "Vault",
+      "kind": "remove",
+      "rowId": {
+        "@path": "id"
+      }
+    },
+    {
+      "id": "empty",
+      "component": "EmptyState",
+      "icon": "key-round",
+      "title": "还没有记录",
+      "description": "点「新增」添加第一条。"
+    }
+  ],
+  "aliases": {
+    "title": [
+      "标题",
+      "页面标题"
+    ]
+  }
+}
